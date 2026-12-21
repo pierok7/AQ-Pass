@@ -1,0 +1,78 @@
+[workspace]
+resolver = "2"
+members = [
+    ".",
+    "crates/aq-crypto",
+    "crates/aq-vault",
+    "crates/aq-mfa",
+    "crates/aq-platform",
+    "crates/aq-backup",
+    "crates/aq-importers",
+]
+
+[workspace.package]
+version = "1.1.0"
+edition = "2021"
+authors = ["Pierpaolo Aquilar"]
+license = "GPL-3.0-only"
+
+[workspace.dependencies]
+argon2 = { version = "0.5", features = ["zeroize"] }
+blake3 = { version = "1.5", features = ["zeroize"] }
+chacha20poly1305 = "0.10"
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
+getrandom = "0.2"
+hex = "0.4"
+hkdf = "0.12"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+subtle = "2.6"
+thiserror = "2"
+uuid = { version = "1.11", features = ["v4", "serde"] }
+zeroize = { version = "1.8", features = ["derive"] }
+
+[package]
+name = "aq-pass"
+version = "1.1.0"
+description = "AQ-Pass — Local-First Offline Password Manager"
+authors = ["Pierpaolo Aquilar"]
+license = "GPL-3.0-only"
+edition = "2021"
+
+[lib]
+name = "aq_pass_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "aq-pass"
+path = "src/main.rs"
+
+[features]
+custom-protocol = ["tauri/custom-protocol"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+aq-backup = { path = "crates/aq-backup" }
+aq-crypto = { path = "crates/aq-crypto" }
+aq-importers = { path = "crates/aq-importers" }
+aq-mfa = { path = "crates/aq-mfa" }
+aq-platform = { path = "crates/aq-platform" }
+aq-vault = { path = "crates/aq-vault" }
+chrono = { workspace = true }
+hex = { workspace = true }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp"] }
+rqrr = "0.9"
+serde = { workspace = true }
+serde_json = { workspace = true }
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+uuid = { workspace = true }
+zeroize = { workspace = true }
+
+[dev-dependencies]
+aq-crypto = { path = "crates/aq-crypto", features = ["test-utils"] }
+aq-mfa = { path = "crates/aq-mfa", features = ["test-utils"] }
+aq-platform = { path = "crates/aq-platform", features = ["test-utils"] }

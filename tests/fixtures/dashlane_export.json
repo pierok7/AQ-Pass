@@ -1,0 +1,25 @@
+{
+  "AUTHENTIFIANT": [
+    {
+      "title": "Assicurazione Auto 🚗",
+      "domain": "assicurazione.example.local",
+      "url": "https://assicurazione.example.local/area-clienti",
+      "login": "paolo.verdi@example.local",
+      "secondaryLogin": "PVERDI01",
+      "password": "DashJson!Pass#1",
+      "note": "Polizza #999111\nScadenza annuale",
+      "otpSecret": "JBSWY3DPEHPK3PXP",
+      "category": "Assicurazioni"
+    }
+  ],
+  "credentials": [
+    {
+      "title": "Portale Energia",
+      "domain": "energia.example.local",
+      "email": "paolo.energia@example.local",
+      "password": "DashJson!Pass#2",
+      "note": "",
+      "category": "Utenze"
+    }
+  ]
+}

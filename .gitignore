@@ -1,0 +1,48 @@
+# Rust / Cargo
+target/
+src-tauri/target/
+**/*.rs.bk
+*.pdb
+
+# Node / Vite / Frontend
+node_modules/
+dist/
+.vite/
+coverage/
+*.tsbuildinfo
+
+# Release artifacts (binaries & checksums built locally)
+releases/
+
+# Local project governance & agent workspace metadata
+.agents/
+STATE.md
+project.config.json
+
+# Vaults, backups, keys, secrets & logs (NEVER commit!)
+*.aqp
+*.aqbackup
+*.kdbx
+*.1pux
+*.csv
+!tests/fixtures/*.csv
+!src-tauri/crates/aq-importers/tests/fixtures/*.csv
+!**/tests/fixtures/*.csv
+*.key
+*.keyx
+*.bak
+*.prev.bak
+*.tmp
+*.log
+.env
+.env.*
+
+# OS & Editor artifacts
+Thumbs.db
+Desktop.ini
+.DS_Store
+.vscode/*
+!.vscode/extensions.json
+.idea/
+*.swp
+*.swo

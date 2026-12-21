@@ -1,0 +1,4 @@
+folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp
+Lavoro,1,login,"Jira Cloud 📊","Note su due righe
+seconda riga","Tenant: acme-eu",0,https://jira.example.local,pm@example.local,BwCsv!Pass1,JBSWY3DPEHPK3PXP
+Personale,0,login,Biblioteca Civica,,,0,https://biblio.example.local,tessera-42,BwCsv!Pass2,

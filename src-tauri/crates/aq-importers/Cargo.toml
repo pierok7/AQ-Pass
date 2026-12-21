@@ -1,0 +1,21 @@
+[package]
+name = "aq-importers"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+aq-crypto = { path = "../aq-crypto" }
+aq-vault = { path = "../aq-vault" }
+chrono = { workspace = true }
+csv = "1.3"
+keepass = { version = "0.8", features = ["save_kdbx4"] }
+quick-xml = "0.37"
+secstr = "0.5"
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+uuid = { workspace = true }
+zeroize = { workspace = true }
+zip = { version = "2.2", default-features = false, features = ["deflate"] }

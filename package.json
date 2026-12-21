@@ -1,0 +1,32 @@
+{
+  "name": "aq-pass-desktop",
+  "private": true,
+  "version": "1.1.0",
+  "license": "GPL-3.0-only",
+  "type": "module",
+  "description": "AQ-Pass Local-First Offline Password Manager UI",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "build:portable": "npm run build && cargo build --manifest-path src-tauri/Cargo.toml --release --bin aq-pass --features custom-protocol",
+    "preview": "vite preview",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2.2.0",
+    "@tauri-apps/plugin-dialog": "^2.2.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "devDependencies": {
+    "@testing-library/jest-dom": "^6.6.3",
+    "@testing-library/react": "^16.1.0",
+    "@types/react": "^18.3.12",
+    "@types/react-dom": "^18.3.1",
+    "@vitejs/plugin-react": "^4.3.4",
+    "jsdom": "^25.0.1",
+    "typescript": "^5.7.2",
+    "vite": "^6.0.7",
+    "vitest": "^2.1.8"
+  }
+}

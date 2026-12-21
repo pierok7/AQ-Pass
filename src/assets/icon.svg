@@ -1,0 +1,155 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <!-- Palette ufficiale AQ -->
+    <linearGradient id="cyanBright" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#00C2FF"/>
+      <stop offset="100%" stop-color="#00A8D6"/>
+    </linearGradient>
+    <linearGradient id="cyanBevel" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0082AD"/>
+      <stop offset="100%" stop-color="#00668A"/>
+    </linearGradient>
+    <linearGradient id="orangeBright" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FF8A00"/>
+      <stop offset="100%" stop-color="#F07010"/>
+    </linearGradient>
+    <linearGradient id="orangeBevel" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#D65608"/>
+      <stop offset="100%" stop-color="#B84304"/>
+    </linearGradient>
+
+    <!-- Maschera Scudo: fori e stacchi 100% nativamente trasparenti -->
+    <mask id="shieldMask">
+      <rect x="0" y="0" width="512" height="512" fill="#FFFFFF"/>
+      <!-- Interno cavo dello scudo -->
+      <path d="M 256,78 Q 200,108 144,122 C 140,218 154,312 194,366 Q 222,404 256,430 Q 290,404 318,366 C 358,312 372,218 368,122 Q 312,108 256,78 Z" fill="#000000"/>
+      <!-- Stacco verticale centrale -->
+      <rect x="250" y="0" width="12" height="512" fill="#000000"/>
+      <!-- Stacchi orizzontali sopra e sotto le barre laterali -->
+      <rect x="90" y="231" width="90" height="10" fill="#000000"/>
+      <rect x="332" y="231" width="90" height="10" fill="#000000"/>
+      <rect x="90" y="263" width="90" height="10" fill="#000000"/>
+      <rect x="332" y="263" width="90" height="10" fill="#000000"/>
+      <!-- Stacco diagonale per gamba sinistra A -->
+      <polygon points="131,376 179,376 218,284 176,266" fill="#000000"/>
+      <!-- Stacco diagonale per coda chiave Q -->
+      <polygon points="335,376 385,376 334,312 296,336" fill="#000000"/>
+    </mask>
+
+    <!-- Maschera Anello Q: buco centrale perfetto + stacchi dove passa la A -->
+    <mask id="ringMask">
+      <rect x="0" y="0" width="512" height="512" fill="#FFFFFF"/>
+      <!-- Foro interno circolare perfetto -->
+      <circle cx="256" cy="252" r="76" fill="#000000"/>
+      <!-- Stacco pulito intorno alla gamba sinistra della A -->
+      <polygon points="256,98 134,376 180,376 256,184" fill="#000000"/>
+      <!-- Stacco pulito intorno alla gamba destra della A -->
+      <polygon points="256,98 328,260 284,260 256,184" fill="#000000"/>
+      <!-- Stacco intorno alla coda chiave Q sul lato destro inferiore -->
+      <polygon points="282,256 384,360 342,374 268,292" fill="#000000"/>
+    </mask>
+
+    <!-- Maschera Serratura (keyhole): foro centrale 100% trasparente -->
+    <mask id="keyholeMask">
+      <rect x="0" y="0" width="512" height="512" fill="#FFFFFF"/>
+      <circle cx="256" cy="244" r="11.5" fill="#000000"/>
+      <polygon points="250,252 262,252 266,294 246,294" fill="#000000"/>
+    </mask>
+
+    <!-- Clip per le zone cromatiche dello scudo -->
+    <clipPath id="shieldOuterClip">
+      <path d="M 256,40 Q 184,78 110,96 C 106,225 124,335 170,396 Q 206,442 256,472 Q 306,442 342,396 C 388,335 406,225 402,96 Q 328,78 256,40 Z"/>
+    </clipPath>
+    <clipPath id="shieldInnerBevelClip">
+      <path d="M 256,58 Q 192,92 126,108 C 122,222 138,324 182,382 Q 214,424 256,452 Q 298,424 330,382 C 374,324 390,222 386,108 Q 320,92 256,58 Z"/>
+    </clipPath>
+    <clipPath id="ringOuterClip">
+      <circle cx="256" cy="252" r="96"/>
+    </clipPath>
+    <clipPath id="ringInnerClip">
+      <circle cx="256" cy="252" r="85"/>
+    </clipPath>
+  </defs>
+
+  <!-- 1. SCUDO GEOMETRICO BICOLORE CON DOPPIO BEVEL -->
+  <g mask="url(#shieldMask)">
+    <!-- Banda esterna brillante -->
+    <g clip-path="url(#shieldOuterClip)">
+      <!-- Alto-sinistra Ciano -->
+      <rect x="0" y="0" width="256" height="268" fill="url(#cyanBright)"/>
+      <!-- Alto-destra Arancio -->
+      <rect x="256" y="0" width="256" height="268" fill="url(#orangeBright)"/>
+      <!-- Segmento laterale basso-sinistra Arancio (sopra gamba A) -->
+      <polygon points="0,268 256,268 156,374 0,374" fill="url(#orangeBright)"/>
+      <!-- Punta basso-sinistra Ciano (sotto gamba A) -->
+      <polygon points="0,374 156,374 256,268 256,512 0,512" fill="url(#cyanBright)"/>
+      <!-- Segmento laterale basso-destra Ciano (sopra coda Q) -->
+      <polygon points="256,268 512,268 512,374 356,374" fill="url(#cyanBright)"/>
+      <!-- Punta basso-destra Arancio (sotto coda Q) -->
+      <polygon points="256,268 356,374 512,374 512,512 256,512" fill="url(#orangeBright)"/>
+    </g>
+
+    <!-- Banda interna bevel più profonda -->
+    <g clip-path="url(#shieldInnerBevelClip)">
+      <rect x="0" y="0" width="256" height="268" fill="url(#cyanBevel)"/>
+      <rect x="256" y="0" width="256" height="268" fill="url(#orangeBevel)"/>
+      <polygon points="0,268 256,268 156,374 0,374" fill="url(#orangeBevel)"/>
+      <polygon points="0,374 156,374 256,268 256,512 0,512" fill="url(#cyanBevel)"/>
+      <polygon points="256,268 512,268 512,374 356,374" fill="url(#cyanBevel)"/>
+      <polygon points="256,268 356,374 512,374 512,512 256,512" fill="url(#orangeBevel)"/>
+    </g>
+  </g>
+
+  <!-- 2. BARRE ORIZZONTALI DI CONNESSIONE SCUDO <-> ANELLO (allineate al profilo esterno scudo) -->
+  <g clip-path="url(#shieldOuterClip)">
+    <rect x="110" y="241" width="54" height="11" fill="url(#cyanBright)"/>
+    <rect x="110" y="252" width="54" height="11" fill="url(#cyanBevel)"/>
+    <rect x="348" y="241" width="54" height="11" fill="url(#orangeBright)"/>
+    <rect x="348" y="252" width="54" height="11" fill="url(#orangeBevel)"/>
+  </g>
+
+  <!-- 3. ANELLO CIRCOLARE Q (PERFETTAMENTE CIRCOLARE, ZERO ALONI) -->
+  <g mask="url(#ringMask)">
+    <!-- Banda esterna anello -->
+    <g clip-path="url(#ringOuterClip)">
+      <!-- Lato sinistro Ciano -->
+      <polygon points="150,140 256,140 256,260 150,340" fill="url(#cyanBright)"/>
+      <!-- Lato destro e inferiore Arancio -->
+      <polygon points="256,140 370,140 370,370 150,370 150,340 256,260" fill="url(#orangeBright)"/>
+    </g>
+    <!-- Banda interna bevel anello (ciano scuro su tutta la circonferenza interna per profondità tech) -->
+    <g clip-path="url(#ringInnerClip)">
+      <circle cx="256" cy="252" r="85" fill="url(#cyanBevel)"/>
+    </g>
+  </g>
+
+  <!-- 4. MONOGRAMMA A CENTRALE -->
+  <!-- Gamba sinistra A (Ciano con doppio tono) -->
+  <polygon points="256,110 144,366 158,366 256,142" fill="url(#cyanBright)"/>
+  <polygon points="256,142 158,366 172,366 256,174" fill="url(#cyanBevel)"/>
+  <!-- Traversa orizzontale della A (Ciano) -->
+  <polygon points="204,264 233,264 230,275 199,275" fill="url(#cyanBright)"/>
+  <polygon points="199,275 230,275 227,286 194,286" fill="url(#cyanBevel)"/>
+  <!-- Gamba destra A (Arancio con doppio tono) -->
+  <polygon points="256,110 318,252 304,252 256,142" fill="url(#orangeBright)"/>
+  <polygon points="256,142 304,252 290,252 256,174" fill="url(#orangeBevel)"/>
+
+  <!-- 5. CODA CHIAVE DENTATA DELLA Q (Arancio) -->
+  <g>
+    <!-- Stelo chiave + punta obliqua -->
+    <polygon points="274,268 372,366 346,366 274,294" fill="url(#orangeBright)"/>
+    <!-- Dettaglio bevel sullo stelo -->
+    <polygon points="274,283 357,366 346,366 274,294" fill="url(#orangeBevel)"/>
+    <!-- Due denti della chiave rivolti verso il basso-sinistra (puliti dentro l'anello) -->
+    <polygon points="282,300 272,310 280,318 290,308" fill="url(#orangeBright)"/>
+    <polygon points="296,314 286,324 294,332 304,322" fill="url(#orangeBright)"/>
+  </g>
+
+  <!-- 6. SERRATURA (KEYHOLE) CENTRALE CON FORO 100% TRASPARENTE -->
+  <g mask="url(#keyholeMask)">
+    <!-- Metà sinistra Ciano -->
+    <path d="M 256,225 A 19,19 0 0 0 243,258 L 236,302 L 256,302 Z" fill="url(#cyanBright)"/>
+    <!-- Metà destra Arancio -->
+    <path d="M 256,225 A 19,19 0 0 1 269,258 L 276,302 L 256,302 Z" fill="url(#orangeBright)"/>
+  </g>
+</svg>

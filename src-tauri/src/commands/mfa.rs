@@ -1,0 +1,1360 @@
+//! Vault MFA 2-step enrollment/disable/rotation & Integrated Offline TOTP Authenticator commands.
+//!
+//! Implements ADR-002 + Certificazione Super Audit Remediation #2:
+//! - `CERT-CRIT-01`: All MFA mutations verify `current_master_password` + `current_keyfile_bytes`
+//!   (+ current TOTP/recovery/ERK on disable/rotate) via `VaultSession::verify_current_factors`.
+//! - `CERT-CRIT-02`: Eliminates `core.session.take()`; uses `rekey_preview` + atomic DPAPI backup/
+//!   store/write/rollback + `session_epoch`/`payload_revision` check + `commit_rekey`.
+//! - `CERT-ALT-02`: `decode_qr_image_offline` requires unlocked session.
+//! - `CERT-ALT-09`: `get_live_totp_codes` does NOT reset autolock timer and borrows via
+//!   `session.iter_totp_entries()` without cloning `VaultPayload`.
+//! - `CERT-MED-05`: Persists `last_totp_step` on enrollment/rotation confirmation and enforces
+//!   2-step MFA rotation (`begin_mfa_rotation` -> `confirm_mfa_rotation`).
+
+use std::time::Instant;
+
+use aq_backup::atomic_write_file;
+use aq_crypto::{
+    unwrap_pepper_with_erk, wrap_pepper_with_erk, EmergencyRecoveryKey, FactorPolicyFlags,
+    UnlockFactors,
+};
+use aq_mfa::{
+    generate_qr_matrix, totp_code, verify_totp_code, MfaEnrollmentRecord, MfaError,
+    MfaProtectionLevel, MfaSecretStore, MfaUnlockGate, OtpAlgorithm, OtpAuthMode, OtpAuthUri,
+    PendingMfaConsumption, TotpConfig, DEFAULT_OTP_DIGITS, DEFAULT_TOTP_PERIOD,
+    DEFAULT_TOTP_SKEW_STEPS,
+};
+use aq_platform::{ClipboardBackend, DEFAULT_CLIPBOARD_CLEAR_SECS};
+use aq_vault::VaultHeader;
+use tauri::State;
+use uuid::Uuid;
+use zeroize::{Zeroize, Zeroizing};
+
+use crate::commands::{consume_keyfile_bytes, current_unix_secs};
+use crate::dto::{
+    CopyResult, DecodedQrTotpDto, LiveTotpCodeDto, MfaEnrollmentBeginResponse,
+    MfaEnrollmentConfirmResponse, VaultStatusDto,
+};
+use crate::qr_decode::decode_qr_image_offline_core;
+use crate::state::{
+    default_mfa_store, format_protection_level, ActiveMfaStore, AppState, CoreState,
+    PendingMfaEnrollment,
+};
+
+const UNIFORM_REAUTH_ERROR: &str = "Credenziali correnti o fattore MFA non validi";
+
+pub(crate) fn active_store_protection_level() -> MfaProtectionLevel {
+    #[cfg(windows)]
+    {
+        aq_mfa::WindowsDpapiCredentialStore::new().active_protection_level()
+    }
+    #[cfg(not(windows))]
+    {
+        MfaProtectionLevel::DpapiUser
+    }
+}
+
+fn format_mfa_lockout(retry_after_secs: u64) -> String {
+    format!("Troppi tentativi falliti. Riprova tra {retry_after_secs} secondi.")
+}
+
+/// Verifies current vault credentials (Master Password, optional Keyfile, and active MFA
+/// TOTP/Recovery Code or post-ERK recovery key) against the active `VaultSession`
+/// via constant-time `verify_current_factors` (`CERT-CRIT-01`).
+pub(crate) fn verify_current_session_factors<B: ClipboardBackend, S: MfaSecretStore>(
+    core: &mut CoreState<B>,
+    mfa_store: Option<&S>,
+    header: &VaultHeader,
+    current_password: &str,
+    current_keyfile: Option<&[u8]>,
+    current_totp_code: Option<&str>,
+    current_recovery_code: Option<&str>,
+    current_erk: Option<&str>,
+    now_unix: u64,
+) -> Result<(Option<Zeroizing<[u8; 32]>>, Option<PendingMfaConsumption>), String> {
+    if header.factor_policy_flags.contains(FactorPolicyFlags::KEYFILE) && current_keyfile.is_none()
+    {
+        return Err("Questo vault richiede il Keyfile corrente per questa operazione".to_owned());
+    }
+
+    let mut current_factors = UnlockFactors::with_password(current_password);
+    if let Some(kf) = current_keyfile {
+        current_factors = current_factors.with_keyfile(kf.to_vec());
+    }
+
+    let mut resolved_pepper: Option<Zeroizing<[u8; 32]>> = None;
+    let mut pending_consumption: Option<PendingMfaConsumption> = None;
+    let requires_mfa = header.factor_policy_flags.requires_os_pepper();
+
+    if requires_mfa {
+        let totp_trimmed = current_totp_code.map(str::trim).filter(|s| !s.is_empty());
+        let rec_trimmed = current_recovery_code
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let erk_trimmed = current_erk.map(str::trim).filter(|s| !s.is_empty());
+
+        if let Some(code) = totp_trimmed {
+            let store = mfa_store
+                .ok_or_else(|| "OS MFA Credential Store non disponibile".to_owned())?;
+            match MfaUnlockGate::verify_totp_readonly(
+                store,
+                &core.replay_guard,
+                &header.vault_id,
+                code,
+                now_unix,
+            ) {
+                Ok((pepper, consumption)) => {
+                    current_factors = current_factors.with_os_mfa_pepper(*pepper);
+                    resolved_pepper = Some(pepper);
+                    pending_consumption = Some(consumption);
+                }
+                Err(MfaError::TemporarilyLocked { retry_after_secs }) => {
+                    return Err(format_mfa_lockout(retry_after_secs));
+                }
+                Err(_) => {
+                    if let Ok(Some(backoff)) =
+                        MfaUnlockGate::record_mfa_failure(store, &header.vault_id, now_unix)
+                    {
+                        return Err(format_mfa_lockout(backoff));
+                    }
+                    return Err(UNIFORM_REAUTH_ERROR.to_owned());
+                }
+            }
+        } else if let Some(rec) = rec_trimmed {
+            let store = mfa_store
+                .ok_or_else(|| "OS MFA Credential Store non disponibile".to_owned())?;
+            match MfaUnlockGate::verify_recovery_code_readonly(
+                store,
+                &header.vault_id,
+                rec,
+                now_unix,
+            ) {
+                Ok((pepper, consumption)) => {
+                    current_factors = current_factors.with_os_mfa_pepper(*pepper);
+                    resolved_pepper = Some(pepper);
+                    pending_consumption = Some(consumption);
+                }
+                Err(MfaError::TemporarilyLocked { retry_after_secs }) => {
+                    return Err(format_mfa_lockout(retry_after_secs));
+                }
+                Err(_) => {
+                    if let Ok(Some(backoff)) =
+                        MfaUnlockGate::record_mfa_failure(store, &header.vault_id, now_unix)
+                    {
+                        return Err(format_mfa_lockout(backoff));
+                    }
+                    return Err(UNIFORM_REAUTH_ERROR.to_owned());
+                }
+            }
+        } else if core.unlocked_via_erk {
+            let erk_str = erk_trimmed.ok_or_else(|| {
+                "Sessione ripristinata via ERK: inserire l'Emergency Recovery Key corrente"
+                    .to_owned()
+            })?;
+            let wrapped = header.erk_wrapped_pepper.ok_or_else(|| {
+                "Questo vault non contiene un blocco Emergency Recovery Kit".to_owned()
+            })?;
+            let erk = EmergencyRecoveryKey::parse_formatted(erk_str)
+                .map_err(|_| UNIFORM_REAUTH_ERROR.to_owned())?;
+            let pepper = unwrap_pepper_with_erk(&erk, &header.vault_id, &wrapped)
+                .map_err(|_| UNIFORM_REAUTH_ERROR.to_owned())?;
+            current_factors = current_factors.with_os_mfa_pepper(*pepper);
+            resolved_pepper = Some(pepper);
+        } else {
+            return Err(
+                "Inserire il codice TOTP corrente (o un codice di recupero) per confermare l'operazione"
+                    .to_owned(),
+            );
+        }
+    }
+
+    let session = core
+        .session
+        .as_ref()
+        .ok_or_else(|| "Vault bloccato".to_owned())?;
+
+    if session.verify_current_factors(&current_factors).is_err() {
+        if requires_mfa && !core.unlocked_via_erk {
+            if let Some(store) = mfa_store {
+                if let Ok(Some(backoff)) =
+                    MfaUnlockGate::record_mfa_failure(store, &header.vault_id, now_unix)
+                {
+                    return Err(format_mfa_lockout(backoff));
+                }
+            }
+        }
+        return Err(UNIFORM_REAUTH_ERROR.to_owned());
+    }
+
+    Ok((resolved_pepper, pending_consumption))
+}
+
+fn build_pending_mfa_bundle(
+    label: String,
+    protection_level: MfaProtectionLevel,
+) -> Result<
+    (
+        MfaEnrollmentRecord,
+        Vec<aq_mfa::RecoveryCode>,
+        Zeroizing<String>,
+        aq_mfa::QrMatrixDto,
+        Zeroizing<String>,
+    ),
+    String,
+> {
+    let totp_cfg = TotpConfig::generate_random(
+        OtpAlgorithm::Sha1,
+        DEFAULT_OTP_DIGITS,
+        DEFAULT_TOTP_PERIOD,
+    )
+    .map_err(|e| format!("Errore generazione seed TOTP: {e}"))?;
+    let secret_base32 = totp_cfg.seed.to_base32();
+    let (mut record, codes) = MfaEnrollmentRecord::new_enrollment(totp_cfg.clone())
+        .map_err(|e| format!("Errore creazione enrollment MFA: {e}"))?;
+    record.protection_level = protection_level;
+    let uri = OtpAuthUri::from_totp(&totp_cfg, label, Some("AQ-Pass".to_owned()))
+        .and_then(|u| u.to_uri_string())
+        .map_err(|e| format!("Errore generazione URI otpauth: {e}"))?;
+    let qr = generate_qr_matrix(uri.as_str())
+        .map_err(|e| format!("Errore generazione QR offline: {e}"))?;
+    Ok((record, codes, uri, qr, secret_base32))
+}
+
+/// Step 1 of 2-step MFA enrollment (`BAS-01`):
+/// Generates a fresh TOTP seed + QR matrix + `PendingMfaEnrollment` in RAM ONLY.
+/// Nothing is persisted to OS DPAPI or the `.aqp` file until `confirm_mfa_enrollment` verifies
+/// a valid 6-digit code from the user's authenticator app.
+#[tauri::command]
+pub async fn begin_mfa_enrollment(
+    state: State<'_, AppState>,
+    account_label: Option<String>,
+) -> Result<MfaEnrollmentBeginResponse, String> {
+    let (vault_id_bytes, captured_epoch) = {
+        let mut core = state.lock_core()?;
+        core.autolock.record_activity(Instant::now());
+        let session = core
+            .session
+            .as_ref()
+            .ok_or_else(|| "Vault bloccato".to_owned())?;
+        let header = session
+            .header()
+            .map_err(|e| format!("Errore lettura header vault: {e}"))?;
+        (header.vault_id, core.session_epoch)
+    };
+
+    let label = account_label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("AQ-Pass:Vault")
+        .to_owned();
+    let protection_level = active_store_protection_level();
+
+    let (record, recovery_codes, uri_str, qr_matrix, secret_base32) =
+        tauri::async_runtime::spawn_blocking(move || {
+            build_pending_mfa_bundle(label, protection_level)
+        })
+        .await
+        .map_err(|e| format!("Errore task begin_mfa_enrollment: {e}"))??;
+
+    {
+        let mut core = state.lock_core()?;
+        if core.session_epoch != captured_epoch || core.session.is_none() {
+            return Err("Vault bloccato durante la preparazione MFA".to_owned());
+        }
+        core.pending_mfa_enrollment = Some(PendingMfaEnrollment {
+            vault_id: vault_id_bytes,
+            record,
+            recovery_codes,
+            created_at: Instant::now(),
+        });
+    }
+
+    Ok(MfaEnrollmentBeginResponse {
+        otpauth_uri: uri_str.as_str().to_owned(),
+        qr_matrix,
+        secret_base32: secret_base32.as_str().to_owned(),
+        protection_level: format_protection_level(protection_level),
+    })
+}
+
+/// Core testable implementation of `confirm_mfa_enrollment` (`CERT-CRIT-01`, `CERT-CRIT-02`, `CERT-MED-05`).
+pub fn confirm_mfa_enrollment_core<B: ClipboardBackend, S: MfaSecretStore>(
+    core: &mut CoreState<B>,
+    mfa_store: &S,
+    totp_code_input: String,
+    current_master_password: String,
+    current_keyfile_bytes: Option<Vec<u8>>,
+) -> Result<MfaEnrollmentConfirmResponse, String> {
+    let mut pw_guard = Zeroizing::new(current_master_password);
+    let mut kf_guard = consume_keyfile_bytes(current_keyfile_bytes);
+    let now_unix = current_unix_secs()?;
+
+    if core.is_pending_enrollment_expired() {
+        core.pending_mfa_enrollment = None;
+        return Err("Sessione di attivazione MFA scaduta; riavviare la procedura".to_owned());
+    }
+
+    let vault_path = core
+        .vault_path
+        .clone()
+        .ok_or_else(|| "Nessun percorso vault attivo".to_owned())?;
+    let header = core
+        .session
+        .as_ref()
+        .ok_or_else(|| "Vault bloccato".to_owned())?
+        .header()
+        .map_err(|e| format!("Header vault non disponibile: {e}"))?
+        .clone();
+
+    if header.factor_policy_flags.requires_os_pepper() {
+        return Err(
+            "MFA è già attiva su questo vault; usare la procedura di rotazione MFA".to_owned(),
+        );
+    }
+
+    let (mut pending_record, printable_codes) = {
+        let pending = core
+            .pending_mfa_enrollment
+            .as_ref()
+            .ok_or_else(|| "Nessuna attivazione MFA in sospeso".to_owned())?;
+        if pending.vault_id != header.vault_id {
+            return Err("L'attivazione MFA in sospeso appartiene a un altro vault".to_owned());
+        }
+        let matched_step = verify_totp_code(
+            &pending.record.totp_config,
+            totp_code_input.trim(),
+            now_unix,
+            DEFAULT_TOTP_SKEW_STEPS,
+        )
+        .map_err(|_| {
+            "Codice TOTP non valido: verificare l'app Authenticator e riprovare".to_owned()
+        })?;
+        let mut record = pending.record.clone();
+        // CERT-MED-05: persist matched step to prevent 30s TOTP replay
+        record.last_totp_step = Some(matched_step);
+        let codes: Vec<String> = pending
+            .recovery_codes
+            .iter()
+            .map(|c| c.expose_for_display().to_owned())
+            .collect();
+        (record, codes)
+    };
+
+    // CERT-CRIT-01: verify current credentials against active session
+    verify_current_session_factors::<B, S>(
+        core,
+        None,
+        &header,
+        pw_guard.as_str(),
+        kf_guard.as_ref().map(|v| v.as_slice()),
+        None,
+        None,
+        None,
+        now_unix,
+    )?;
+
+    let mut new_factors = UnlockFactors::with_password(pw_guard.as_str());
+    pw_guard.zeroize();
+    if let Some(ref mut kf) = kf_guard {
+        new_factors = new_factors.with_keyfile(kf.as_slice().to_vec());
+        kf.zeroize();
+    }
+    new_factors = new_factors.with_os_mfa_pepper(*pending_record.os_mfa_pepper);
+
+    let new_policy_bits = header.factor_policy_flags.bits()
+        | FactorPolicyFlags::OS_TPM_DPAPI
+        | FactorPolicyFlags::EXT_TOTP_GATE;
+    let new_policy = FactorPolicyFlags::from_bits(new_policy_bits)
+        .map_err(|e| format!("Policy fattori non valida: {e}"))?;
+
+    let erk = EmergencyRecoveryKey::generate()
+        .map_err(|e| format!("Errore generazione Emergency Recovery Key: {e}"))?;
+    let erk_formatted = erk.to_formatted_string();
+    let wrapped_pepper =
+        wrap_pepper_with_erk(&erk, &header.vault_id, &pending_record.os_mfa_pepper)
+            .map_err(|e| format!("Errore wrapping ERK pepper: {e}"))?;
+
+    let protection_level = pending_record.protection_level;
+    pending_record.failed_attempts = 0;
+    pending_record.locked_until_unix = None;
+
+    let (staged, sealed) = {
+        let session = core
+            .session
+            .as_ref()
+            .ok_or_else(|| "Vault bloccato".to_owned())?;
+        session
+            .rekey_preview(
+                &new_factors,
+                new_policy,
+                header.kdf_params,
+                Some(wrapped_pepper),
+                None,
+            )
+            .map_err(|e| format!("Errore rekey vault con MFA: {e}"))?
+    };
+    drop(new_factors);
+
+    // CERT-CRIT-02: backup old DPAPI record -> store new -> atomic write -> rollback on error
+    let old_record = mfa_store.load_enrollment(&header.vault_id).ok();
+    mfa_store
+        .store_enrollment(&header.vault_id, &pending_record)
+        .map_err(|e| format!("Errore salvataggio MFA in OS Credential Store: {e}"))?;
+
+    if let Err(e) = atomic_write_file(&vault_path, &sealed) {
+        if let Some(old) = old_record {
+            let _ = mfa_store.store_enrollment(&header.vault_id, &old);
+        } else {
+            let _ = mfa_store.delete_enrollment(&header.vault_id);
+        }
+        return Err(format!("Errore scrittura atomica vault MFA: {e}"));
+    }
+
+    let session = core
+        .session
+        .as_mut()
+        .ok_or_else(|| "Vault bloccato prima del commit MFA".to_owned())?;
+    session
+        .commit_rekey(staged)
+        .map_err(|e| format!("Errore commit rekey MFA: {e}"))?;
+    core.payload_revision = core.payload_revision.wrapping_add(1);
+    core.pending_mfa_enrollment = None;
+    core.mfa_protection_level = Some(protection_level);
+    core.autolock.record_activity(Instant::now());
+
+    Ok(MfaEnrollmentConfirmResponse {
+        status: core.status(),
+        recovery_codes: printable_codes,
+        emergency_recovery_key: erk_formatted.as_str().to_owned(),
+        protection_level: format_protection_level(protection_level),
+    })
+}
+
+/// Step 2 of 2-step MFA enrollment (`CERT-CRIT-01`, `CERT-CRIT-02`, `CERT-MED-05`).
+#[tauri::command]
+pub async fn confirm_mfa_enrollment(
+    state: State<'_, AppState>,
+    totp_code_input: String,
+    current_master_password: String,
+    current_keyfile_bytes: Option<Vec<u8>>,
+) -> Result<MfaEnrollmentConfirmResponse, String> {
+    let _io_guard = state.io_write_lock.lock().await;
+    let mut pw_guard = Zeroizing::new(current_master_password);
+    let mut kf_guard = consume_keyfile_bytes(current_keyfile_bytes);
+    let now_unix = current_unix_secs()?;
+
+    let (
+        vault_path,
+        vault_id_bytes,
+        captured_epoch,
+        captured_rev,
+        pending_record,
+        printable_codes,
+        erk_formatted,
+        staged,
+        sealed,
+    ) = {
+        let mut core = state.lock_core()?;
+        core.autolock.record_activity(Instant::now());
+        if core.is_pending_enrollment_expired() {
+            core.pending_mfa_enrollment = None;
+            return Err("Sessione di attivazione MFA scaduta; riavviare la procedura".to_owned());
+        }
+        let captured_epoch = core.session_epoch;
+        let captured_rev = core.payload_revision;
+        let vault_path = core
+            .vault_path
+            .clone()
+            .ok_or_else(|| "Nessun percorso vault attivo".to_owned())?;
+        let header = core
+            .session
+            .as_ref()
+            .ok_or_else(|| "Vault bloccato".to_owned())?
+            .header()
+            .map_err(|e| format!("Header vault non disponibile: {e}"))?
+            .clone();
+
+        if header.factor_policy_flags.requires_os_pepper() {
+            return Err(
+                "MFA è già attiva su questo vault; usare la procedura di rotazione MFA".to_owned(),
+            );
+        }
+
+        let (mut pending_record, printable_codes) = {
+            let pending = core
+                .pending_mfa_enrollment
+                .as_ref()
+                .ok_or_else(|| "Nessuna attivazione MFA in sospeso".to_owned())?;
+            if pending.vault_id != header.vault_id {
+                return Err("L'attivazione MFA in sospeso appartiene a un altro vault".to_owned());
+            }
+            let matched_step = verify_totp_code(
+                &pending.record.totp_config,
+                totp_code_input.trim(),
+                now_unix,
+                DEFAULT_TOTP_SKEW_STEPS,
+            )
+            .map_err(|_| {
+                "Codice TOTP non valido: verificare l'app Authenticator e riprovare".to_owned()
+            })?;
+            let mut rec = pending.record.clone();
+            rec.last_totp_step = Some(matched_step);
+            rec.failed_attempts = 0;
+            rec.locked_until_unix = None;
+            let codes: Vec<String> = pending
+                .recovery_codes
+                .iter()
+                .map(|c| c.expose_for_display().to_owned())
+                .collect();
+            (rec, codes)
+        };
+
+        verify_current_session_factors::<_, ActiveMfaStore>(
+            &mut core,
+            None,
+            &header,
+            pw_guard.as_str(),
+            kf_guard.as_ref().map(|v| v.as_slice()),
+            None,
+            None,
+            None,
+            now_unix,
+        )?;
+
+        let mut new_factors = UnlockFactors::with_password(pw_guard.as_str());
+        pw_guard.zeroize();
+        if let Some(ref mut kf) = kf_guard {
+            new_factors = new_factors.with_keyfile(kf.as_slice().to_vec());
+            kf.zeroize();
+        }
+        new_factors = new_factors.with_os_mfa_pepper(*pending_record.os_mfa_pepper);
+
+        let new_policy_bits = header.factor_policy_flags.bits()
+            | FactorPolicyFlags::OS_TPM_DPAPI
+            | FactorPolicyFlags::EXT_TOTP_GATE;
+        let new_policy = FactorPolicyFlags::from_bits(new_policy_bits)
+            .map_err(|e| format!("Policy fattori non valida: {e}"))?;
+
+        let erk = EmergencyRecoveryKey::generate()
+            .map_err(|e| format!("Errore generazione Emergency Recovery Key: {e}"))?;
+        let erk_formatted = erk.to_formatted_string();
+        let wrapped_pepper =
+            wrap_pepper_with_erk(&erk, &header.vault_id, &pending_record.os_mfa_pepper)
+                .map_err(|e| format!("Errore wrapping ERK pepper: {e}"))?;
+
+        let session = core
+            .session
+            .as_ref()
+            .ok_or_else(|| "Vault bloccato".to_owned())?;
+        let (staged, sealed) = session
+            .rekey_preview(
+                &new_factors,
+                new_policy,
+                header.kdf_params,
+                Some(wrapped_pepper),
+                None,
+            )
+            .map_err(|e| format!("Errore rekey vault con MFA: {e}"))?;
+        drop(new_factors);
+
+        pending_record.protection_level = active_store_protection_level();
+
+        (
+            vault_path,
+            header.vault_id,
+            captured_epoch,
+            captured_rev,
+            pending_record,
+            printable_codes,
+            erk_formatted,
+            staged,
+            sealed,
+        )
+    };
+
+    let store = default_mfa_store()?;
+    let protection_level = pending_record.protection_level;
+    let write_path = vault_path.clone();
+    let record_for_store = pending_record.clone();
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let old_record = store.load_enrollment(&vault_id_bytes).ok();
+        store
+            .store_enrollment(&vault_id_bytes, &record_for_store)
+            .map_err(|e| format!("Errore salvataggio MFA in OS Credential Store: {e}"))?;
+
+        if let Err(e) = atomic_write_file(&write_path, &sealed) {
+            if let Some(old) = old_record {
+                let _ = store.store_enrollment(&vault_id_bytes, &old);
+            } else {
+                let _ = store.delete_enrollment(&vault_id_bytes);
+            }
+            return Err(format!("Errore scrittura atomica vault MFA: {e}"));
+        }
+        Ok::<_, String>(())
+    })
+    .await
+    .map_err(|e| format!("Errore task confirm_mfa_enrollment: {e}"))??;
+
+    let mut core = state.lock_core()?;
+    if core.session_epoch != captured_epoch || core.payload_revision != captured_rev {
+        drop(staged);
+        return Err(
+            "Sessione vault bloccata o modificata durante l'attivazione MFA; riaprire il vault"
+                .to_owned(),
+        );
+    }
+    let session = core
+        .session
+        .as_mut()
+        .ok_or_else(|| "Vault bloccato prima del commit MFA".to_owned())?;
+    session
+        .commit_rekey(staged)
+        .map_err(|e| format!("Errore commit rekey MFA: {e}"))?;
+    core.payload_revision = core.payload_revision.wrapping_add(1);
+    core.pending_mfa_enrollment = None;
+    core.mfa_protection_level = Some(protection_level);
+
+    Ok(MfaEnrollmentConfirmResponse {
+        status: core.status(),
+        recovery_codes: printable_codes,
+        emergency_recovery_key: erk_formatted.as_str().to_owned(),
+        protection_level: format_protection_level(protection_level),
+    })
+}
+
+/// Core testable implementation of `disable_vault_mfa` (`CERT-CRIT-01`, `CERT-CRIT-02`).
+pub fn disable_vault_mfa_core<B: ClipboardBackend, S: MfaSecretStore>(
+    core: &mut CoreState<B>,
+    mfa_store: &S,
+    current_master_password: String,
+    current_keyfile_bytes: Option<Vec<u8>>,
+    current_totp_code: Option<String>,
+    current_recovery_code: Option<String>,
+    current_erk: Option<String>,
+) -> Result<VaultStatusDto, String> {
+    let mut pw_guard = Zeroizing::new(current_master_password);
+    let mut kf_guard = consume_keyfile_bytes(current_keyfile_bytes);
+    let now_unix = current_unix_secs()?;
+
+    let vault_path = core
+        .vault_path
+        .clone()
+        .ok_or_else(|| "Nessun percorso vault attivo".to_owned())?;
+    let header = core
+        .session
+        .as_ref()
+        .ok_or_else(|| "Vault bloccato".to_owned())?
+        .header()
+        .map_err(|e| format!("Header vault non disponibile: {e}"))?
+        .clone();
+
+    if !header.factor_policy_flags.requires_os_pepper() {
+        return Err("MFA non è attiva su questo vault".to_owned());
+    }
+
+    // CERT-CRIT-01: verify current credentials + current MFA factor (or ERK)
+    let (_pepper, _consumption) = verify_current_session_factors(
+        core,
+        Some(mfa_store),
+        &header,
+        pw_guard.as_str(),
+        kf_guard.as_ref().map(|v| v.as_slice()),
+        current_totp_code.as_deref(),
+        current_recovery_code.as_deref(),
+        current_erk.as_deref(),
+        now_unix,
+    )?;
+
+    let mut new_factors = UnlockFactors::with_password(pw_guard.as_str());
+    pw_guard.zeroize();
+    if let Some(ref mut kf) = kf_guard {
+        new_factors = new_factors.with_keyfile(kf.as_slice().to_vec());
+        kf.zeroize();
+    }
+
+    let new_policy_bits = header.factor_policy_flags.bits()
+        & !(FactorPolicyFlags::OS_TPM_DPAPI | FactorPolicyFlags::EXT_TOTP_GATE);
+    let new_policy = FactorPolicyFlags::from_bits(new_policy_bits)
+        .map_err(|e| format!("Policy fattori non valida: {e}"))?;
+
+    let (staged, sealed) = {
+        let session = core
+            .session
+            .as_ref()
+            .ok_or_else(|| "Vault bloccato".to_owned())?;
+        session
+            .rekey_preview(&new_factors, new_policy, header.kdf_params, None, None)
+            .map_err(|e| format!("Errore rekey rimozione MFA: {e}"))?
+    };
+    drop(new_factors);
+
+    atomic_write_file(&vault_path, &sealed)
+        .map_err(|e| format!("Errore scrittura atomica vault senza MFA: {e}"))?;
+    let _ = mfa_store.delete_enrollment(&header.vault_id);
+
+    let session = core
+        .session
+        .as_mut()
+        .ok_or_else(|| "Vault bloccato prima del commit rimozione MFA".to_owned())?;
+    session
+        .commit_rekey(staged)
+        .map_err(|e| format!("Errore commit rimozione MFA: {e}"))?;
+    core.payload_revision = core.payload_revision.wrapping_add(1);
+    core.mfa_protection_level = None;
+    core.pending_mfa_enrollment = None;
+    core.pending_mfa_rotation = None;
+    core.unlocked_via_erk = false;
+    core.replay_guard.clear_vault(&header.vault_id);
+    core.autolock.record_activity(Instant::now());
+
+    Ok(core.status())
+}
+
+/// Disables vault-level TOTP MFA, verifying current credentials + current MFA factor (or ERK),
+/// rekeying the `.aqp` vault without `OS_TPM_DPAPI | EXT_TOTP_GATE`, and removing the OS
+/// Credential Store enrollment only after disk persistence succeeds (`CERT-CRIT-01`, `CERT-CRIT-02`).
+#[tauri::command]
+pub async fn disable_vault_mfa(
+    state: State<'_, AppState>,
+    current_master_password: String,
+    current_keyfile_bytes: Option<Vec<u8>>,
+    current_totp_code: Option<String>,
+    current_recovery_code: Option<String>,
+    current_erk: Option<String>,
+) -> Result<VaultStatusDto, String> {
+    let _io_guard = state.io_write_lock.lock().await;
+    let mut pw_guard = Zeroizing::new(current_master_password);
+    let mut kf_guard = consume_keyfile_bytes(current_keyfile_bytes);
+    let now_unix = current_unix_secs()?;
+
+    let store = default_mfa_store()?;
+
+    let (vault_path, vault_id_bytes, captured_epoch, captured_rev, staged, sealed) = {
+        let mut core = state.lock_core()?;
+        core.autolock.record_activity(Instant::now());
+        let captured_epoch = core.session_epoch;
+        let captured_rev = core.payload_revision;
+        let vault_path = core
+            .vault_path
+            .clone()
+            .ok_or_else(|| "Nessun percorso vault attivo".to_owned())?;
+        let header = core
+            .session
+            .as_ref()
+            .ok_or_else(|| "Vault bloccato".to_owned())?
+            .header()
+            .map_err(|e| format!("Header vault non disponibile: {e}"))?
+            .clone();
+
+        if !header.factor_policy_flags.requires_os_pepper() {
+            return Err("MFA non è attiva su questo vault".to_owned());
+        }
+
+        verify_current_session_factors(
+            &mut core,
+            Some(&store),
+            &header,
+            pw_guard.as_str(),
+            kf_guard.as_ref().map(|v| v.as_slice()),
+            current_totp_code.as_deref(),
+            current_recovery_code.as_deref(),
+            current_erk.as_deref(),
+            now_unix,
+        )?;
+
+        let mut new_factors = UnlockFactors::with_password(pw_guard.as_str());
+        pw_guard.zeroize();
+        if let Some(ref mut kf) = kf_guard {
+            new_factors = new_factors.with_keyfile(kf.as_slice().to_vec());
+            kf.zeroize();
+        }
+
+        let new_policy_bits = header.factor_policy_flags.bits()
+            & !(FactorPolicyFlags::OS_TPM_DPAPI | FactorPolicyFlags::EXT_TOTP_GATE);
+        let new_policy = FactorPolicyFlags::from_bits(new_policy_bits)
+            .map_err(|e| format!("Policy fattori non valida: {e}"))?;
+
+        let session = core
+            .session
+            .as_ref()
+            .ok_or_else(|| "Vault bloccato".to_owned())?;
+        let (staged, sealed) = session
+            .rekey_preview(&new_factors, new_policy, header.kdf_params, None, None)
+            .map_err(|e| format!("Errore rekey rimozione MFA: {e}"))?;
+        drop(new_factors);
+
+        (
+            vault_path,
+            header.vault_id,
+            captured_epoch,
+            captured_rev,
+            staged,
+            sealed,
+        )
+    };
+
+    tauri::async_runtime::spawn_blocking(move || {
+        atomic_write_file(&vault_path, &sealed)
+            .map_err(|e| format!("Errore scrittura atomica vault senza MFA: {e}"))?;
+        let _ = store.delete_enrollment(&vault_id_bytes);
+        Ok::<_, String>(())
+    })
+    .await
+    .map_err(|e| format!("Errore task disable_vault_mfa: {e}"))??;
+
+    let mut core = state.lock_core()?;
+    if core.session_epoch != captured_epoch || core.payload_revision != captured_rev {
+        drop(staged);
+        return Err(
+            "Sessione vault bloccata o modificata durante la disattivazione MFA; riaprire il vault"
+                .to_owned(),
+        );
+    }
+    let session = core
+        .session
+        .as_mut()
+        .ok_or_else(|| "Vault bloccato prima del commit rimozione MFA".to_owned())?;
+    session
+        .commit_rekey(staged)
+        .map_err(|e| format!("Errore commit rimozione MFA: {e}"))?;
+    core.payload_revision = core.payload_revision.wrapping_add(1);
+    core.mfa_protection_level = None;
+    core.pending_mfa_enrollment = None;
+    core.pending_mfa_rotation = None;
+    core.unlocked_via_erk = false;
+    core.replay_guard.clear_vault(&vault_id_bytes);
+
+    Ok(core.status())
+}
+
+/// Step 1 of 2-step MFA rotation (`CERT-MED-05`):
+/// Generates a fresh TOTP seed + QR matrix + 8 recovery codes in RAM (`pending_mfa_rotation`)
+/// WITHOUT mutating OS DPAPI or the `.aqp` vault until `confirm_mfa_rotation` verifies
+/// both current credentials and the 1st TOTP code of the new secret.
+#[tauri::command]
+pub async fn begin_mfa_rotation(
+    state: State<'_, AppState>,
+    account_label: Option<String>,
+) -> Result<MfaEnrollmentBeginResponse, String> {
+    let (vault_id_bytes, captured_epoch) = {
+        let mut core = state.lock_core()?;
+        core.autolock.record_activity(Instant::now());
+        let session = core
+            .session
+            .as_ref()
+            .ok_or_else(|| "Vault bloccato".to_owned())?;
+        let header = session
+            .header()
+            .map_err(|e| format!("Errore lettura header vault: {e}"))?;
+        if !header.factor_policy_flags.requires_os_pepper() {
+            return Err("MFA non è attiva su questo vault; usare l'attivazione MFA".to_owned());
+        }
+        (header.vault_id, core.session_epoch)
+    };
+
+    let label = account_label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("AQ-Pass:Vault")
+        .to_owned();
+    let protection_level = active_store_protection_level();
+
+    let (record, recovery_codes, uri_str, qr_matrix, secret_base32) =
+        tauri::async_runtime::spawn_blocking(move || {
+            build_pending_mfa_bundle(label, protection_level)
+        })
+        .await
+        .map_err(|e| format!("Errore task begin_mfa_rotation: {e}"))??;
+
+    {
+        let mut core = state.lock_core()?;
+        if core.session_epoch != captured_epoch || core.session.is_none() {
+            return Err("Vault bloccato durante la preparazione rotazione MFA".to_owned());
+        }
+        core.pending_mfa_rotation = Some(PendingMfaEnrollment {
+            vault_id: vault_id_bytes,
+            record,
+            recovery_codes,
+            created_at: Instant::now(),
+        });
+    }
+
+    Ok(MfaEnrollmentBeginResponse {
+        otpauth_uri: uri_str.as_str().to_owned(),
+        qr_matrix,
+        secret_base32: secret_base32.as_str().to_owned(),
+        protection_level: format_protection_level(protection_level),
+    })
+}
+
+/// Core testable implementation of `confirm_mfa_rotation` (`CERT-CRIT-01`, `CERT-CRIT-02`, `CERT-MED-05`).
+#[allow(clippy::too_many_arguments)]
+pub fn confirm_mfa_rotation_core<B: ClipboardBackend, S: MfaSecretStore>(
+    core: &mut CoreState<B>,
+    mfa_store: &S,
+    new_totp_code: String,
+    current_master_password: String,
+    current_keyfile_bytes: Option<Vec<u8>>,
+    current_totp_code: Option<String>,
+    current_recovery_code: Option<String>,
+    current_erk: Option<String>,
+) -> Result<MfaEnrollmentConfirmResponse, String> {
+    let mut pw_guard = Zeroizing::new(current_master_password);
+    let mut kf_guard = consume_keyfile_bytes(current_keyfile_bytes);
+    let now_unix = current_unix_secs()?;
+
+    if core.is_pending_rotation_expired() {
+        core.pending_mfa_rotation = None;
+        return Err("Sessione di rotazione MFA scaduta; riavviare la procedura".to_owned());
+    }
+
+    let vault_path = core
+        .vault_path
+        .clone()
+        .ok_or_else(|| "Nessun percorso vault attivo".to_owned())?;
+    let header = core
+        .session
+        .as_ref()
+        .ok_or_else(|| "Vault bloccato".to_owned())?
+        .header()
+        .map_err(|e| format!("Header vault non disponibile: {e}"))?
+        .clone();
+
+    if !header.factor_policy_flags.requires_os_pepper() {
+        return Err("MFA non è attiva su questo vault".to_owned());
+    }
+
+    // Verify 1st TOTP code against the NEW pending secret before touching DPAPI or disk
+    let (mut new_record, printable_codes) = {
+        let pending = core
+            .pending_mfa_rotation
+            .as_ref()
+            .ok_or_else(|| "Nessuna rotazione MFA in sospeso".to_owned())?;
+        if pending.vault_id != header.vault_id {
+            return Err("La rotazione MFA in sospeso appartiene a un altro vault".to_owned());
+        }
+        let matched_step = verify_totp_code(
+            &pending.record.totp_config,
+            new_totp_code.trim(),
+            now_unix,
+            DEFAULT_TOTP_SKEW_STEPS,
+        )
+        .map_err(|_| {
+            "Codice TOTP del nuovo segreto non valido: verificare l'app Authenticator e riprovare"
+                .to_owned()
+        })?;
+        let mut rec = pending.record.clone();
+        rec.last_totp_step = Some(matched_step);
+        rec.failed_attempts = 0;
+        rec.locked_until_unix = None;
+        let codes: Vec<String> = pending
+            .recovery_codes
+            .iter()
+            .map(|c| c.expose_for_display().to_owned())
+            .collect();
+        (rec, codes)
+    };
+
+    // CERT-CRIT-01: verify current credentials + current MFA factor (or ERK)
+    verify_current_session_factors(
+        core,
+        Some(mfa_store),
+        &header,
+        pw_guard.as_str(),
+        kf_guard.as_ref().map(|v| v.as_slice()),
+        current_totp_code.as_deref(),
+        current_recovery_code.as_deref(),
+        current_erk.as_deref(),
+        now_unix,
+    )?;
+
+    let mut new_factors = UnlockFactors::with_password(pw_guard.as_str());
+    pw_guard.zeroize();
+    if let Some(ref mut kf) = kf_guard {
+        new_factors = new_factors.with_keyfile(kf.as_slice().to_vec());
+        kf.zeroize();
+    }
+    new_factors = new_factors.with_os_mfa_pepper(*new_record.os_mfa_pepper);
+
+    let new_policy_bits = header.factor_policy_flags.bits()
+        | FactorPolicyFlags::OS_TPM_DPAPI
+        | FactorPolicyFlags::EXT_TOTP_GATE;
+    let new_policy = FactorPolicyFlags::from_bits(new_policy_bits)
+        .map_err(|e| format!("Policy fattori non valida: {e}"))?;
+
+    let erk = EmergencyRecoveryKey::generate()
+        .map_err(|e| format!("Errore generazione Emergency Recovery Key: {e}"))?;
+    let erk_formatted = erk.to_formatted_string();
+    let wrapped_pepper = wrap_pepper_with_erk(&erk, &header.vault_id, &new_record.os_mfa_pepper)
+        .map_err(|e| format!("Errore wrapping ERK pepper: {e}"))?;
+
+    let protection_level = new_record.protection_level;
+    new_record.protection_level = protection_level;
+
+    let (staged, sealed) = {
+        let session = core
+            .session
+            .as_ref()
+            .ok_or_else(|| "Vault bloccato".to_owned())?;
+        session
+            .rekey_preview(
+                &new_factors,
+                new_policy,
+                header.kdf_params,
+                Some(wrapped_pepper),
+                None,
+            )
+            .map_err(|e| format!("Errore rekey rotazione MFA: {e}"))?
+    };
+    drop(new_factors);
+
+    // CERT-CRIT-02: backup old DPAPI record -> store new -> atomic write -> rollback on failure
+    let old_record = mfa_store.load_enrollment(&header.vault_id).ok();
+    mfa_store
+        .store_enrollment(&header.vault_id, &new_record)
+        .map_err(|e| format!("Errore aggiornamento OS Credential Store: {e}"))?;
+
+    if let Err(e) = atomic_write_file(&vault_path, &sealed) {
+        if let Some(old) = old_record {
+            let _ = mfa_store.store_enrollment(&header.vault_id, &old);
+        } else {
+            let _ = mfa_store.delete_enrollment(&header.vault_id);
+        }
+        return Err(format!("Errore scrittura atomica vault ruotato: {e}"));
+    }
+
+    let session = core
+        .session
+        .as_mut()
+        .ok_or_else(|| "Vault bloccato prima del commit rotazione MFA".to_owned())?;
+    session
+        .commit_rekey(staged)
+        .map_err(|e| format!("Errore commit rotazione MFA: {e}"))?;
+    core.payload_revision = core.payload_revision.wrapping_add(1);
+    core.pending_mfa_rotation = None;
+    core.mfa_protection_level = Some(protection_level);
+    core.unlocked_via_erk = false;
+    core.replay_guard.clear_vault(&header.vault_id);
+    core.autolock.record_activity(Instant::now());
+
+    Ok(MfaEnrollmentConfirmResponse {
+        status: core.status(),
+        recovery_codes: printable_codes,
+        emergency_recovery_key: erk_formatted.as_str().to_owned(),
+        protection_level: format_protection_level(protection_level),
+    })
+}
+
+/// Step 2 of 2-step MFA rotation (`CERT-CRIT-01`, `CERT-CRIT-02`, `CERT-MED-05`).
+#[tauri::command]
+pub async fn confirm_mfa_rotation(
+    state: State<'_, AppState>,
+    new_totp_code: String,
+    current_master_password: String,
+    current_keyfile_bytes: Option<Vec<u8>>,
+    current_totp_code: Option<String>,
+    current_recovery_code: Option<String>,
+    current_erk: Option<String>,
+) -> Result<MfaEnrollmentConfirmResponse, String> {
+    let _io_guard = state.io_write_lock.lock().await;
+    let mut pw_guard = Zeroizing::new(current_master_password);
+    let mut kf_guard = consume_keyfile_bytes(current_keyfile_bytes);
+    let now_unix = current_unix_secs()?;
+
+    let store = default_mfa_store()?;
+
+    let (
+        vault_path,
+        vault_id_bytes,
+        captured_epoch,
+        captured_rev,
+        new_record,
+        printable_codes,
+        erk_formatted,
+        staged,
+        sealed,
+    ) = {
+        let mut core = state.lock_core()?;
+        core.autolock.record_activity(Instant::now());
+        if core.is_pending_rotation_expired() {
+            core.pending_mfa_rotation = None;
+            return Err("Sessione di rotazione MFA scaduta; riavviare la procedura".to_owned());
+        }
+        let captured_epoch = core.session_epoch;
+        let captured_rev = core.payload_revision;
+        let vault_path = core
+            .vault_path
+            .clone()
+            .ok_or_else(|| "Nessun percorso vault attivo".to_owned())?;
+        let header = core
+            .session
+            .as_ref()
+            .ok_or_else(|| "Vault bloccato".to_owned())?
+            .header()
+            .map_err(|e| format!("Header vault non disponibile: {e}"))?
+            .clone();
+
+        if !header.factor_policy_flags.requires_os_pepper() {
+            return Err("MFA non è attiva su questo vault".to_owned());
+        }
+
+        let (mut new_record, printable_codes) = {
+            let pending = core
+                .pending_mfa_rotation
+                .as_ref()
+                .ok_or_else(|| "Nessuna rotazione MFA in sospeso".to_owned())?;
+            if pending.vault_id != header.vault_id {
+                return Err("La rotazione MFA in sospeso appartiene a un altro vault".to_owned());
+            }
+            let matched_step = verify_totp_code(
+                &pending.record.totp_config,
+                new_totp_code.trim(),
+                now_unix,
+                DEFAULT_TOTP_SKEW_STEPS,
+            )
+            .map_err(|_| {
+                "Codice TOTP del nuovo segreto non valido: verificare l'app Authenticator e riprovare"
+                    .to_owned()
+            })?;
+            let mut rec = pending.record.clone();
+            rec.last_totp_step = Some(matched_step);
+            rec.failed_attempts = 0;
+            rec.locked_until_unix = None;
+            let codes: Vec<String> = pending
+                .recovery_codes
+                .iter()
+                .map(|c| c.expose_for_display().to_owned())
+                .collect();
+            (rec, codes)
+        };
+
+        verify_current_session_factors(
+            &mut core,
+            Some(&store),
+            &header,
+            pw_guard.as_str(),
+            kf_guard.as_ref().map(|v| v.as_slice()),
+            current_totp_code.as_deref(),
+            current_recovery_code.as_deref(),
+            current_erk.as_deref(),
+            now_unix,
+        )?;
+
+        let mut new_factors = UnlockFactors::with_password(pw_guard.as_str());
+        pw_guard.zeroize();
+        if let Some(ref mut kf) = kf_guard {
+            new_factors = new_factors.with_keyfile(kf.as_slice().to_vec());
+            kf.zeroize();
+        }
+        new_factors = new_factors.with_os_mfa_pepper(*new_record.os_mfa_pepper);
+
+        let new_policy_bits = header.factor_policy_flags.bits()
+            | FactorPolicyFlags::OS_TPM_DPAPI
+            | FactorPolicyFlags::EXT_TOTP_GATE;
+        let new_policy = FactorPolicyFlags::from_bits(new_policy_bits)
+            .map_err(|e| format!("Policy fattori non valida: {e}"))?;
+
+        let erk = EmergencyRecoveryKey::generate()
+            .map_err(|e| format!("Errore generazione Emergency Recovery Key: {e}"))?;
+        let erk_formatted = erk.to_formatted_string();
+        let wrapped_pepper =
+            wrap_pepper_with_erk(&erk, &header.vault_id, &new_record.os_mfa_pepper)
+                .map_err(|e| format!("Errore wrapping ERK pepper: {e}"))?;
+
+        let session = core
+            .session
+            .as_ref()
+            .ok_or_else(|| "Vault bloccato".to_owned())?;
+        let (staged, sealed) = session
+            .rekey_preview(
+                &new_factors,
+                new_policy,
+                header.kdf_params,
+                Some(wrapped_pepper),
+                None,
+            )
+            .map_err(|e| format!("Errore rekey rotazione MFA: {e}"))?;
+        drop(new_factors);
+
+        new_record.protection_level = active_store_protection_level();
+
+        (
+            vault_path,
+            header.vault_id,
+            captured_epoch,
+            captured_rev,
+            new_record,
+            printable_codes,
+            erk_formatted,
+            staged,
+            sealed,
+        )
+    };
+
+    let protection_level = new_record.protection_level;
+    let write_path = vault_path.clone();
+    let record_for_store = new_record.clone();
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let old_record = store.load_enrollment(&vault_id_bytes).ok();
+        store
+            .store_enrollment(&vault_id_bytes, &record_for_store)
+            .map_err(|e| format!("Errore aggiornamento OS Credential Store: {e}"))?;
+
+        if let Err(e) = atomic_write_file(&write_path, &sealed) {
+            if let Some(old) = old_record {
+                let _ = store.store_enrollment(&vault_id_bytes, &old);
+            } else {
+                let _ = store.delete_enrollment(&vault_id_bytes);
+            }
+            return Err(format!("Errore scrittura atomica vault ruotato: {e}"));
+        }
+        Ok::<_, String>(())
+    })
+    .await
+    .map_err(|e| format!("Errore task confirm_mfa_rotation: {e}"))??;
+
+    let mut core = state.lock_core()?;
+    if core.session_epoch != captured_epoch || core.payload_revision != captured_rev {
+        drop(staged);
+        return Err(
+            "Sessione vault bloccata o modificata durante la rotazione MFA; riaprire il vault"
+                .to_owned(),
+        );
+    }
+    let session = core
+        .session
+        .as_mut()
+        .ok_or_else(|| "Vault bloccato prima del commit rotazione MFA".to_owned())?;
+    session
+        .commit_rekey(staged)
+        .map_err(|e| format!("Errore commit rotazione MFA: {e}"))?;
+    core.payload_revision = core.payload_revision.wrapping_add(1);
+    core.pending_mfa_rotation = None;
+    core.mfa_protection_level = Some(protection_level);
+    core.unlocked_via_erk = false;
+    core.replay_guard.clear_vault(&vault_id_bytes);
+
+    Ok(MfaEnrollmentConfirmResponse {
+        status: core.status(),
+        recovery_codes: printable_codes,
+        emergency_recovery_key: erk_formatted.as_str().to_owned(),
+        protection_level: format_protection_level(protection_level),
+    })
+}
+
+/// Decodes a QR code image (PNG/JPEG/WebP/BMP) 100% offline in RAM.
+/// Requires an active unlocked vault session (`CERT-ALT-02`).
+#[tauri::command]
+pub async fn decode_qr_image_offline(
+    state: State<'_, AppState>,
+    image_bytes: Vec<u8>,
+) -> Result<DecodedQrTotpDto, String> {
+    {
+        let core = state.lock_core()?;
+        if core.session.is_none() {
+            return Err("Vault bloccato".to_owned());
+        }
+    }
+    let guarded = Zeroizing::new(image_bytes);
+    tauri::async_runtime::spawn_blocking(move || decode_qr_image_offline_core(guarded))
+        .await
+        .map_err(|e| format!("Errore task decodifica QR offline: {e}"))?
+}
+
+/// Computes live RFC 6238 TOTP codes for all unlocked vault entries that configure `totp_uri`.
+/// Does NOT reset the auto-lock idle timer and borrows entries directly without cloning
+/// `VaultPayload` (`CERT-ALT-09`).
+#[tauri::command]
+pub fn get_live_totp_codes(state: State<'_, AppState>) -> Result<Vec<LiveTotpCodeDto>, String> {
+    let core = state.lock_core()?;
+    let session = core
+        .session
+        .as_ref()
+        .ok_or_else(|| "Vault bloccato".to_owned())?;
+
+    let now = current_unix_secs()?;
+    let entries = session
+        .iter_totp_entries()
+        .map_err(|e| format!("Errore lettura voci TOTP: {e}"))?;
+
+    let mut out = Vec::new();
+    for entry in entries {
+        let Some(ref uri_secret) = entry.totp_uri else {
+            continue;
+        };
+        let Ok(parsed) = OtpAuthUri::parse(uri_secret.expose_secret()) else {
+            continue;
+        };
+        let OtpAuthMode::Totp { period } = parsed.mode else {
+            continue;
+        };
+        let Ok(cfg) = parsed.to_totp_config() else {
+            continue;
+        };
+        let Ok(code) = totp_code(&cfg, now) else {
+            continue;
+        };
+        let remaining_secs = period - (now % period);
+        out.push(LiveTotpCodeDto {
+            entry_id: entry.id.to_string(),
+            title: entry.title.clone(),
+            username: entry.username.clone(),
+            issuer: parsed.issuer.clone(),
+            code,
+            remaining_secs,
+            period,
+            digits: parsed.digits,
+            algorithm: parsed.algorithm.as_uri_str().to_owned(),
+        });
+    }
+
+    Ok(out)
+}
+
+/// Copies the live TOTP code for `entry_id` to the Win+V-safe clipboard with 15s auto-clear.
+#[tauri::command]
+pub fn copy_live_totp_to_clipboard(
+    state: State<'_, AppState>,
+    entry_id: String,
+) -> Result<CopyResult, String> {
+    let mut core = state.lock_core()?;
+    let now_inst = Instant::now();
+    core.autolock.record_activity(now_inst);
+    let uuid = Uuid::parse_str(entry_id.trim()).map_err(|_| "ID voce non valido".to_owned())?;
+
+    let code_guard: Zeroizing<String> = {
+        let session = core
+            .session
+            .as_ref()
+            .ok_or_else(|| "Vault bloccato".to_owned())?;
+        let secret = session
+            .get_entry_secret_by_id(uuid)
+            .map_err(|e| format!("Voce non trovata: {e}"))?;
+        let uri = secret
+            .totp_uri
+            .as_ref()
+            .ok_or_else(|| "Nessun TOTP configurato per questa voce".to_owned())?;
+        let parsed = OtpAuthUri::parse(uri.expose_secret())
+            .map_err(|e| format!("URI TOTP non valido: {e}"))?;
+        let cfg = parsed
+            .to_totp_config()
+            .map_err(|e| format!("Configurazione TOTP non valida: {e}"))?;
+        let now_unix = current_unix_secs()?;
+        let code = totp_code(&cfg, now_unix).map_err(|e| format!("Errore calcolo TOTP: {e}"))?;
+        Zeroizing::new(code)
+    };
+
+    core.clipboard
+        .copy_secret(&code_guard, now_inst)
+        .map_err(|e| format!("Errore copia codice TOTP: {e}"))?;
+
+    Ok(CopyResult {
+        copied: true,
+        clear_after_secs: DEFAULT_CLIPBOARD_CLEAR_SECS,
+        field: "totp".to_owned(),
+    })
+}

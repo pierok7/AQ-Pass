@@ -1,0 +1,5 @@
+Title,URL,Username,Password,Notes,OTPAuth
+"Caffè Cloud ☕",https://cloud.example.local,alice@example.local,"iCloud#Pass!42","Nota multilinea
+Seconda riga",otpauth://totp/CaffeCloud:alice@example.local?secret=JBSWY3DPEHPK3PXP&issuer=CaffeCloud
+Portale HR,https://hr.example.local,alice.hr,"HrPass!2026",,MFRGGZDFMZTWQ2LK
+Servizio Senza Note,https://simple.example.local,bob@example.local,SimplePass123,,

@@ -1,0 +1,43 @@
+# Changelog
+
+All notable changes to **AQ-Pass** are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+---
+
+## [1.1.0] — 2026-12-20
+
+### Security & Hardening (Super Audit — 29/29 Findings Closed)
+- **AQVault v2 Format & Anti Single-File Bypass (`CRIT-01`):**
+  - Introduced `AQVault v2` with OS/DPAPI domain separation and `AQ-ERK-v1` Emergency Recovery Key pepper bound into the authenticated header AAD.
+  - Preserved backward-compatible opening of `AQVault v1` vaults (`v1 → v2`), alongside automatic `pre-restore-*.aqp.bak` creation before every restore/rollback.
+- **Deterministic Portable Release & Offline Smoke-Test (`CRIT-02`):**
+  - Added `scripts/build-release.ps1` building `dist/`, compiling `aq-pass.exe` with `--features custom-protocol`, running the full Rust workspace, custom-protocol, and frontend test suites, generating `SHA256SUMS.txt` + `vault_format_version.txt`, and running a standalone offline smoke-test asserting 0 TCP / 0 UDP / 0 port-1420 connections across the entire recursive descendant process tree (including `msedgewebview2.exe`).
+- **Clipboard & Session Lock Hardening:**
+  - Enforced Windows `ExcludeClipboardContentFromMonitorProcessing` and `CanUploadToCloudClipboard = 0` to keep secrets out of `Win+V` history and cloud sync.
+  - Hardened timed clipboard clearing, idle timeout, and OS session lock (`WM_WTSSESSION_CHANGE`).
+- **Rollback Script Path Containment (`MED-04`):**
+  - Hardened `scripts/rollback-build.ps1` with strict version validation, canonical `ReleasesRoot` containment check, and atomic file replacement.
+- **Strict CSP & Zero-Secret UI Verification:**
+  - Verified `connect-src 'none'` CSP, zero network crates, redacted `[REDACTED]` `Debug` traits, and `ZeroizeOnDrop` across all secret types.
+
+### Added ("KeePass 2027" UX Features)
+- **Integrated Offline Authenticator (TOTP):** Live RFC 6238 code generation, countdown ring, and one-click secure clipboard copy.
+- **Offline QR Code Scanner:** Local PNG/JPEG/WebP/BMP QR code decoding in Rust (`image` + `rqrr`) for TOTP provisioning without any network calls.
+- **Account Recovery Codes Vaulting:** Per-entry recovery code storage with used/unused tracking policy.
+- **Isolated Chrome / Edge CSV Import & Secure Shredding:** Import Chrome/Edge CSV exports into an isolated `ChromeProfile` namespace with secure CSV file shredding (`shred`) afterwards.
+- **Offline Password & Passphrase Generator:** CSPRNG (`getrandom`) password and passphrase generation strictly inside the Rust backend.
+- **Enhanced Multi-Manager Importer & Export UI:** Interactive 4-stage import wizard with Zero-Secret dry-run preview & deduplication across 7 managers / 11 formats, plus encrypted `.aqp` and `.kdbx` export.
+- **Open Source GitHub Readiness (`GPL-3.0-only`):** Added `LICENSE`, `.gitignore`, `README.md`, `SECURITY.md`, `CONTRIBUTING.md`, and `CHANGELOG.md`.
+
+---
+
+## [1.0.0] — 2026-12-20
+
+### Added
+- Initial local-first offline password manager architecture (Tauri v2 + 6 Rust crates + React/TypeScript Zero-Secret UI).
+- `AQVault v1` binary format with Argon2id, BLAKE3 keyfile pre-hashing, HKDF-SHA256, XChaCha20-Poly1305 AEAD, header AAD, and 4 KiB block padding.
+- Separated MFA store with Windows DPAPI sealing and TOTP support.
+- 4-stage normalized import pipeline (Google Password Manager, iCloud Keychain, KeePass KDBX/XML, Bitwarden, 1Password, Dashlane, Chrome/Edge) and encrypted `.aqp`/`.kdbx` export.
+- Atomic persistence (`temp + fsync + replace`), encrypted `.aqbackup` snapshots, and `scripts/rollback-build.ps1`.

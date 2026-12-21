@@ -1,0 +1,37 @@
+[package]
+name = "aq-mfa"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[features]
+default = []
+test-utils = []
+
+[dependencies]
+blake3 = { workspace = true }
+getrandom = { workspace = true }
+hex = { workspace = true }
+hmac = "0.12"
+qrcode = { version = "0.14", default-features = false }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha1 = "0.10"
+sha2 = { workspace = true }
+subtle = { workspace = true }
+thiserror = { workspace = true }
+zeroize = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security_Credentials",
+    "Win32_Security_Cryptography",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+] }
+
+[dev-dependencies]
+aq-crypto = { path = "../aq-crypto", features = ["test-utils"] }
+aq-vault = { path = "../aq-vault" }

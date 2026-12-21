@@ -1,0 +1,47 @@
+{
+  "encrypted": false,
+  "folders": [
+    { "id": "f-work", "name": "Lavoro" },
+    { "id": "f-pers", "name": "Personale" }
+  ],
+  "items": [
+    {
+      "id": "bw-1",
+      "folderId": "f-work",
+      "type": 1,
+      "name": "GitLab Aziendale 🚀",
+      "notes": "Accesso VPN richiesto\nLinea 2",
+      "creationDate": "2025-05-01T10:00:00Z",
+      "revisionDate": "2026-01-20T12:30:00Z",
+      "login": {
+        "uris": [
+          { "uri": "https://gitlab.example.local" },
+          { "uri": "https://git-alt.example.local" }
+        ],
+        "username": "dev.user@example.local",
+        "password": "BwJson!Secret#1",
+        "totp": "otpauth://totp/GitLab:dev.user?secret=JBSWY3DPEHPK3PXP&issuer=GitLab"
+      },
+      "fields": [
+        { "name": "SSH_Passphrase", "value": "HiddenPhrase!99", "type": 1 },
+        { "name": "Team", "value": "Platform", "type": 0 }
+      ]
+    },
+    {
+      "id": "bw-2",
+      "folderId": "f-pers",
+      "type": 1,
+      "name": "Email Personale",
+      "notes": "",
+      "login": {
+        "uris": [
+          { "uri": "https://mail.example.local" }
+        ],
+        "username": "user.pers@example.local",
+        "password": "BwJson!Secret#2",
+        "totp": "NB2HI4DTHIXS653XO4"
+      },
+      "fields": []
+    }
+  ]
+}
