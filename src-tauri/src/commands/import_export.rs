@@ -5,6 +5,7 @@
 //! - `ALT-10`: Async `spawn_blocking` parsing/export + atomic staging before committing to RAM.
 //! - `MED-08`: Unconditional `Zeroizing` wrapping of `export_password` and `export_keyfile_bytes`.
 
+use std::path::Path;
 use std::time::Instant;
 
 use aq_backup::atomic_write_file;
@@ -21,7 +22,7 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::commands::consume_keyfile_bytes;
 use crate::dto::ExportResult;
 use crate::path_guard::{
-    validate_export_path, validate_local_path, PathPolicy, MAX_IMPORT_FILE_BYTES,
+    read_capped_file, validate_export_path, validate_local_path, PathPolicy, MAX_IMPORT_FILE_BYTES,
 };
 use crate::state::AppState;
 
@@ -52,32 +53,50 @@ fn resolve_target_namespace(chrome_profile_label: Option<String>) -> EntrySource
     }
 }
 
-#[tauri::command]
-pub async fn preview_import(
-    state: State<'_, AppState>,
-    format: ImportFormat,
-    file_bytes: Vec<u8>,
-    import_password: Option<String>,
-    import_keyfile_bytes: Option<Vec<u8>>,
-    chrome_profile_label: Option<String>,
-    source_file_path: Option<String>,
-) -> Result<ImportDryRunReport, String> {
-    let bytes_guard = Zeroizing::new(file_bytes);
+/// Loads import bytes into a `Zeroizing<Vec<u8>>` with strict size cap (`MAX_IMPORT_FILE_BYTES`).
+/// When `validated_source` is `Some`, reads directly from disk via `read_capped_file` so the
+/// parsed payload always matches the file later eligible for `shred_local_file` (`CERT-ALT-01`).
+fn load_import_bytes(
+    file_bytes: Option<Zeroizing<Vec<u8>>>,
+    validated_source: Option<&Path>,
+) -> Result<Zeroizing<Vec<u8>>, String> {
+    if let Some(src_path) = validated_source {
+        return read_capped_file(src_path, MAX_IMPORT_FILE_BYTES);
+    }
+    let bytes_guard = file_bytes.ok_or_else(|| {
+        "Nessun file di importazione fornito (specificare file_bytes o source_file_path)"
+            .to_owned()
+    })?;
     if (bytes_guard.len() as u64) > MAX_IMPORT_FILE_BYTES {
         return Err(format!(
             "File di importazione troppo grande (limite massimo {} byte)",
             MAX_IMPORT_FILE_BYTES
         ));
     }
+    Ok(bytes_guard)
+}
 
-    let validated_source = match source_file_path.as_deref().map(str::trim) {
-        Some(raw) if !raw.is_empty() => {
-            Some(validate_local_path(raw, PathPolicy::ImportOrShredFile)?)
+#[tauri::command]
+pub async fn preview_import(
+    state: State<'_, AppState>,
+    format: ImportFormat,
+    file_bytes: Option<Vec<u8>>,
+    import_password: Option<String>,
+    import_keyfile_bytes: Option<Vec<u8>>,
+    chrome_profile_label: Option<String>,
+    source_file_path: Option<String>,
+) -> Result<ImportDryRunReport, String> {
+    let bytes_guard = file_bytes.map(Zeroizing::new);
+    if let Some(ref guarded) = bytes_guard {
+        if (guarded.len() as u64) > MAX_IMPORT_FILE_BYTES {
+            return Err(format!(
+                "File di importazione troppo grande (limite massimo {} byte)",
+                MAX_IMPORT_FILE_BYTES
+            ));
         }
-        _ => None,
-    };
+    }
 
-    // ALT-05: check unlocked session BEFORE parsing untrusted bytes
+    // ALT-05: check unlocked session BEFORE probing paths or parsing untrusted bytes
     let (existing_metadata, captured_epoch) = {
         let mut core = state.lock_core()?;
         core.autolock.record_activity(Instant::now());
@@ -91,11 +110,27 @@ pub async fn preview_import(
         (meta, core.session_epoch)
     };
 
+    let validated_source = match source_file_path.as_deref().map(str::trim) {
+        Some(raw) if !raw.is_empty() => {
+            Some(validate_local_path(raw, PathPolicy::ImportOrShredFile)?)
+        }
+        _ => None,
+    };
+
+    if validated_source.is_none() && bytes_guard.is_none() {
+        return Err(
+            "Nessun file di importazione fornito (specificare file_bytes o source_file_path)"
+                .to_owned(),
+        );
+    }
+
     let target_namespace = resolve_target_namespace(chrome_profile_label);
+    let source_for_read = validated_source.clone();
 
     let report = tauri::async_runtime::spawn_blocking(move || {
+        let raw_bytes = load_import_bytes(bytes_guard, source_for_read.as_deref())?;
         let opts = build_import_options(import_password, import_keyfile_bytes);
-        let parsed = parse_import(format, bytes_guard, &opts)
+        let parsed = parse_import(format, raw_bytes, &opts)
             .map_err(|e| format!("Errore parsing importazione: {e}"))?;
         Ok::<_, String>(dry_run_import_with_namespace(
             &parsed,
@@ -123,29 +158,24 @@ pub async fn preview_import(
 pub async fn commit_import_entries(
     state: State<'_, AppState>,
     format: ImportFormat,
-    file_bytes: Vec<u8>,
+    file_bytes: Option<Vec<u8>>,
     import_password: Option<String>,
     import_keyfile_bytes: Option<Vec<u8>>,
     duplicate_policy: DuplicatePolicy,
     chrome_profile_label: Option<String>,
     source_file_path: Option<String>,
 ) -> Result<ImportCommitResult, String> {
-    let bytes_guard = Zeroizing::new(file_bytes);
-    if (bytes_guard.len() as u64) > MAX_IMPORT_FILE_BYTES {
-        return Err(format!(
-            "File di importazione troppo grande (limite massimo {} byte)",
-            MAX_IMPORT_FILE_BYTES
-        ));
+    let bytes_guard = file_bytes.map(Zeroizing::new);
+    if let Some(ref guarded) = bytes_guard {
+        if (guarded.len() as u64) > MAX_IMPORT_FILE_BYTES {
+            return Err(format!(
+                "File di importazione troppo grande (limite massimo {} byte)",
+                MAX_IMPORT_FILE_BYTES
+            ));
+        }
     }
 
-    let validated_source = match source_file_path.as_deref().map(str::trim) {
-        Some(raw) if !raw.is_empty() => {
-            Some(validate_local_path(raw, PathPolicy::ImportOrShredFile)?)
-        }
-        _ => None,
-    };
-
-    // ALT-05: verify session is unlocked BEFORE parsing
+    // ALT-05: verify session is unlocked BEFORE probing paths or parsing
     let (expected_vault_id, initial_epoch) = {
         let mut core = state.lock_core()?;
         core.autolock.record_activity(Instant::now());
@@ -159,11 +189,27 @@ pub async fn commit_import_entries(
         (vid, core.session_epoch)
     };
 
+    let validated_source = match source_file_path.as_deref().map(str::trim) {
+        Some(raw) if !raw.is_empty() => {
+            Some(validate_local_path(raw, PathPolicy::ImportOrShredFile)?)
+        }
+        _ => None,
+    };
+
+    if validated_source.is_none() && bytes_guard.is_none() {
+        return Err(
+            "Nessun file di importazione fornito (specificare file_bytes o source_file_path)"
+                .to_owned(),
+        );
+    }
+
     let target_namespace = resolve_target_namespace(chrome_profile_label);
+    let source_for_read = validated_source.clone();
 
     let parsed = tauri::async_runtime::spawn_blocking(move || {
+        let raw_bytes = load_import_bytes(bytes_guard, source_for_read.as_deref())?;
         let opts = build_import_options(import_password, import_keyfile_bytes);
-        parse_import(format, bytes_guard, &opts)
+        parse_import(format, raw_bytes, &opts)
             .map_err(|e| format!("Errore parsing importazione: {e}"))
     })
     .await
@@ -366,4 +412,129 @@ pub async fn export_vault_encrypted(
         bytes_written: bytes_len,
         format: fmt_lower,
     })
+}
+
+#[cfg(test)]
+pub(crate) fn preview_import_core<B: aq_platform::ClipboardBackend>(
+    core: &mut crate::state::CoreState<B>,
+    format: ImportFormat,
+    file_bytes: Option<Vec<u8>>,
+    import_password: Option<String>,
+    import_keyfile_bytes: Option<Vec<u8>>,
+    chrome_profile_label: Option<String>,
+    source_file_path: Option<String>,
+) -> Result<ImportDryRunReport, String> {
+    let bytes_guard = file_bytes.map(Zeroizing::new);
+    core.autolock.record_activity(Instant::now());
+    let existing_metadata = core
+        .session
+        .as_ref()
+        .ok_or_else(|| "Vault bloccato".to_owned())?
+        .list_metadata()
+        .map_err(|e| format!("Errore lettura metadati vault: {e}"))?;
+
+    let validated_source = match source_file_path.as_deref().map(str::trim) {
+        Some(raw) if !raw.is_empty() => {
+            Some(validate_local_path(raw, PathPolicy::ImportOrShredFile)?)
+        }
+        _ => None,
+    };
+
+    let raw_bytes = load_import_bytes(bytes_guard, validated_source.as_deref())?;
+    let target_namespace = resolve_target_namespace(chrome_profile_label);
+    let opts = build_import_options(import_password, import_keyfile_bytes);
+    let parsed = parse_import(format, raw_bytes, &opts)
+        .map_err(|e| format!("Errore parsing importazione: {e}"))?;
+    let report = dry_run_import_with_namespace(&parsed, &existing_metadata, &target_namespace);
+
+    if let Some(src_path) = validated_source {
+        core.register_shreddable_import_file(&src_path);
+    }
+
+    Ok(report)
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn commit_import_entries_core<B: aq_platform::ClipboardBackend>(
+    core: &mut crate::state::CoreState<B>,
+    format: ImportFormat,
+    file_bytes: Option<Vec<u8>>,
+    import_password: Option<String>,
+    import_keyfile_bytes: Option<Vec<u8>>,
+    duplicate_policy: DuplicatePolicy,
+    chrome_profile_label: Option<String>,
+    source_file_path: Option<String>,
+) -> Result<ImportCommitResult, String> {
+    let bytes_guard = file_bytes.map(Zeroizing::new);
+    core.autolock.record_activity(Instant::now());
+    let vault_path = core
+        .vault_path
+        .clone()
+        .ok_or_else(|| "Nessun percorso vault attivo".to_owned())?;
+    if core.session.is_none() {
+        return Err("Vault bloccato".to_owned());
+    }
+
+    let validated_source = match source_file_path.as_deref().map(str::trim) {
+        Some(raw) if !raw.is_empty() => {
+            Some(validate_local_path(raw, PathPolicy::ImportOrShredFile)?)
+        }
+        _ => None,
+    };
+
+    let raw_bytes = load_import_bytes(bytes_guard, validated_source.as_deref())?;
+    let target_namespace = resolve_target_namespace(chrome_profile_label);
+    let opts = build_import_options(import_password, import_keyfile_bytes);
+    let parsed = parse_import(format, raw_bytes, &opts)
+        .map_err(|e| format!("Errore parsing importazione: {e}"))?;
+
+    let session = core
+        .session
+        .as_mut()
+        .ok_or_else(|| "Vault bloccato".to_owned())?;
+    let backup_payload = session
+        .clone_payload()
+        .map_err(|e| format!("Errore backup payload: {e}"))?;
+    let backup_nonce = session
+        .header()
+        .map_err(|e| format!("Errore header vault: {e}"))?
+        .nonce;
+
+    let result = match commit_import_with_namespace(
+        session,
+        parsed.entries,
+        duplicate_policy,
+        target_namespace,
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = session.commit_payload(backup_payload, backup_nonce);
+            return Err(format!("Errore importazione voci: {e}"));
+        }
+    };
+
+    let candidate_payload = session
+        .clone_payload()
+        .map_err(|e| format!("Errore clonazione payload importato: {e}"))?;
+    let (new_nonce, sealed) = session
+        .seal_payload_preview(&candidate_payload)
+        .map_err(|e| format!("Errore cifratura vault importato: {e}"))?;
+    session
+        .commit_payload(backup_payload, backup_nonce)
+        .map_err(|e| format!("Errore ripristino staging: {e}"))?;
+
+    atomic_write_file(&vault_path, &sealed)
+        .map_err(|e| format!("Errore scrittura atomica vault dopo import: {e}"))?;
+
+    session
+        .commit_payload(candidate_payload, new_nonce)
+        .map_err(|e| format!("Errore commit importazione: {e}"))?;
+    core.payload_revision = core.payload_revision.wrapping_add(1);
+
+    if let Some(src_path) = validated_source {
+        core.register_shreddable_import_file(&src_path);
+    }
+
+    Ok(result)
 }

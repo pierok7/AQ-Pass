@@ -1079,3 +1079,31 @@ h3 {
     grid-template-columns: 1fr;
   }
 }
+
+/* ADR-003 v1.2.0: Embedded Entry 2FA/MFA + Recovery Codes & Remember Vault Path */
+.mfa-entry-section {
+  padding: 14px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background-color: var(--bg-elevated);
+}
+
+.totp-live-box {
+  padding: 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background-color: var(--bg-surface);
+}
+
+.recovery-drawer {
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.remember-path-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 6px;
+}

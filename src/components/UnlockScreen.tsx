@@ -38,6 +38,46 @@ function formatLockBanner(reason: string | null): string | null {
   }
 }
 
+const LAST_VAULT_PATH_STORAGE_KEY = 'aqpass.last_vault_path';
+
+function isValidAqpPath(value: string): boolean {
+  const trimmed = value.trim();
+  if (trimmed.length <= 4 || trimmed.length > 512) return false;
+  if (/[\x00-\x1f]/.test(trimmed)) return false;
+  return /\.aqp$/i.test(trimmed);
+}
+
+function readRememberedVaultPath(): string | null {
+  try {
+    const stored = window.localStorage.getItem(LAST_VAULT_PATH_STORAGE_KEY);
+    if (!stored) return null;
+    if (!isValidAqpPath(stored)) {
+      window.localStorage.removeItem(LAST_VAULT_PATH_STORAGE_KEY);
+      return null;
+    }
+    return stored.trim();
+  } catch {
+    return null;
+  }
+}
+
+function persistRememberedVaultPath(path: string): void {
+  if (!isValidAqpPath(path)) return;
+  try {
+    window.localStorage.setItem(LAST_VAULT_PATH_STORAGE_KEY, path.trim());
+  } catch {
+    // Ignore storage quota / privacy mode errors
+  }
+}
+
+function forgetRememberedVaultPath(): void {
+  try {
+    window.localStorage.removeItem(LAST_VAULT_PATH_STORAGE_KEY);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
 export const UnlockScreen: React.FC<UnlockScreenProps> = ({
   theme,
   onToggleTheme,
@@ -46,7 +86,12 @@ export const UnlockScreen: React.FC<UnlockScreenProps> = ({
   lockReason,
 }) => {
   const [mode, setMode] = useState<UnlockMode>('open');
-  const [vaultPath, setVaultPath] = useState<string>(initialVaultPath ?? '');
+  const [rememberVaultPath, setRememberVaultPath] = useState<boolean>(() =>
+    Boolean(readRememberedVaultPath()),
+  );
+  const [vaultPath, setVaultPath] = useState<string>(
+    () => initialVaultPath ?? readRememberedVaultPath() ?? '',
+  );
   const [masterPassword, setMasterPassword] = useState<string>('');
   const [confirmPassword, setConfirmPassword] = useState<string>('');
   const [showMasterPw, setShowMasterPw] = useState<boolean>(false);
@@ -85,15 +130,32 @@ export const UnlockScreen: React.FC<UnlockScreenProps> = ({
     }
   }, []);
 
-  // BAS-04: auto-inspect policy when returning from auto-lock with an active vault path
+  // BAS-04: auto-inspect policy when returning from auto-lock or restoring opted-in .aqp path
   useEffect(() => {
-    if (initialVaultPath) {
-      setVaultPath(initialVaultPath);
+    const targetPath = initialVaultPath || readRememberedVaultPath();
+    if (targetPath) {
+      setVaultPath(targetPath);
       if (mode === 'open' || mode === 'recover') {
-        void inspectPolicy(initialVaultPath);
+        void inspectPolicy(targetPath);
       }
     }
   }, [initialVaultPath, inspectPolicy, mode]);
+
+  const handleToggleRememberPath = (checked: boolean) => {
+    setRememberVaultPath(checked);
+    if (!checked) {
+      forgetRememberedVaultPath();
+    } else if (isValidAqpPath(vaultPath)) {
+      persistRememberedVaultPath(vaultPath);
+    }
+  };
+
+  const handleForgetVaultPath = () => {
+    forgetRememberedVaultPath();
+    setRememberVaultPath(false);
+    setVaultPath('');
+    setPolicy(null);
+  };
 
   const switchMode = (next: UnlockMode) => {
     setMode(next);
@@ -194,6 +256,11 @@ export const UnlockScreen: React.FC<UnlockScreenProps> = ({
           keyfileBytes: kfArray,
           enableTotpMfa,
         });
+        if (rememberVaultPath) {
+          persistRememberedVaultPath(vaultPath);
+        } else {
+          forgetRememberedVaultPath();
+        }
         const createdPw = masterPassword;
         setMasterPassword('');
         setConfirmPassword('');
@@ -220,6 +287,11 @@ export const UnlockScreen: React.FC<UnlockScreenProps> = ({
           keyfileBytes: kfArray,
           emergencyRecoveryKey: erkInput.trim(),
         });
+        if (rememberVaultPath) {
+          persistRememberedVaultPath(vaultPath);
+        } else {
+          forgetRememberedVaultPath();
+        }
         setMasterPassword('');
         setErkInput('');
         keyfile.clear();
@@ -232,6 +304,11 @@ export const UnlockScreen: React.FC<UnlockScreenProps> = ({
           totpCode: !useRecoveryCode && totpCode.trim() ? totpCode.trim() : null,
           recoveryCode: useRecoveryCode && recoveryCode.trim() ? recoveryCode.trim() : null,
         });
+        if (rememberVaultPath) {
+          persistRememberedVaultPath(vaultPath);
+        } else {
+          forgetRememberedVaultPath();
+        }
         setMasterPassword('');
         setTotpCode('');
         setRecoveryCode('');
@@ -561,6 +638,28 @@ export const UnlockScreen: React.FC<UnlockScreenProps> = ({
                     >
                       {mode === 'create' ? 'Scegli posizione di salvataggio...' : 'Sfoglia...'}
                     </button>
+                  </div>
+                  <div className="remember-path-row">
+                    <label className="checkbox-row">
+                      <input
+                        id="remember-vault-path"
+                        type="checkbox"
+                        checked={rememberVaultPath}
+                        onChange={(e) => handleToggleRememberPath(e.target.checked)}
+                        disabled={busy}
+                      />
+                      <span>Ricorda percorso file vault (.aqp)</span>
+                    </label>
+                    {(rememberVaultPath || vaultPath.trim()) && (
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        onClick={handleForgetVaultPath}
+                        disabled={busy}
+                      >
+                        Dimentica percorso
+                      </button>
+                    )}
                   </div>
                 </div>
 

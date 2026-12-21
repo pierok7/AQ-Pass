@@ -315,7 +315,9 @@ describe('AQ-Pass v1.1.0 Desktop UI (KeePass 2027 + CSP Strict)', () => {
     });
   });
 
-  it('4. AuthenticatorView: decode QR offline, codici live TOTP, recovery codes + badge <= 2', async () => {
+  it('4. 2FA / QR / Codici di recupero nella scheda voce & assenza tab Authenticator separata', async () => {
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true);
+    openDialogMock.mockResolvedValueOnce('C:\\Temp\\totp-qr.png');
     invokeMock.mockImplementation(async (cmd: string) => {
       if (cmd === 'get_vault_status') {
         return makeStatus({ unlocked: true, vault_id: 'v-1', entry_count: 2 });
@@ -340,6 +342,28 @@ describe('AQ-Pass v1.1.0 Desktop UI (KeePass 2027 + CSP Strict)', () => {
       if (cmd === 'copy_live_totp_to_clipboard') {
         return { copied: true, clear_after_secs: 15, field: 'totp' };
       }
+      if (cmd === 'reveal_entry_secret') {
+        return {
+          id: 'entry-primary-1',
+          password: 'S3cur3!Password',
+          notes: '',
+          totp_uri: null,
+          current_totp_code: '123456',
+          totp_remaining_secs: 18,
+          custom_fields: [],
+          password_history_count: 1,
+          mfa_recovery_codes: [
+            { id: 'rc-1', code: 'AAAA-1111', used_at: null },
+            { id: 'rc-2', code: 'BBBB-2222', used_at: '2026-12-20T10:00:00Z' },
+          ],
+        };
+      }
+      if (cmd === 'add_entry_recovery_codes') {
+        return ['rc-3'];
+      }
+      if (cmd === 'mark_entry_recovery_code_used') {
+        return null;
+      }
       if (cmd === 'decode_qr_image_offline') {
         return {
           otpauth_uri: 'otpauth://totp/Cloudflare:ops@local?secret=JBSWY3DPEHPK3PXP&issuer=Cloudflare',
@@ -350,6 +374,9 @@ describe('AQ-Pass v1.1.0 Desktop UI (KeePass 2027 + CSP Strict)', () => {
           period: 30,
         };
       }
+      if (cmd === 'shred_local_file') {
+        return { bytes_overwritten: 2048, deleted: true };
+      }
       if (cmd === 'check_autolock') {
         return { locked: false, reason: null, clipboard_cleared: false, clipboard_clear_failed: false };
       }
@@ -358,11 +385,14 @@ describe('AQ-Pass v1.1.0 Desktop UI (KeePass 2027 + CSP Strict)', () => {
 
     const { container } = render(<App />);
 
-    fireEvent.click(await screen.findByRole('button', { name: /Authenticator \/ 2FA/i }));
+    // Sidebar must NOT contain standalone Authenticator / 2FA tab
+    expect(await screen.findByRole('option', { name: /GitHub Enterprise/i })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Authenticator \/ 2FA/i })).not.toBeInTheDocument();
 
-    // Live TOTP code + low recovery code warning badge (<= 2)
+    // Select entry -> live TOTP code + low recovery code warning badge (<= 2)
+    fireEvent.click(screen.getByRole('option', { name: /GitHub Enterprise/i }));
     expect(await screen.findByText('123 456')).toBeInTheDocument();
-    expect(screen.getByText(/Codici recupero quasi esauriti \(2\/4\)/i)).toBeInTheDocument();
+    expect(screen.getByText(/Attenzione: solo 2 codici di recupero rimasti!/i)).toBeInTheDocument();
 
     // 1-click copy live TOTP
     fireEvent.click(screen.getByRole('button', { name: 'Copia TOTP' }));
@@ -372,17 +402,38 @@ describe('AQ-Pass v1.1.0 Desktop UI (KeePass 2027 + CSP Strict)', () => {
       });
     });
 
-    // Open Add 2FA form & decode offline QR image
-    fireEvent.click(screen.getByRole('button', { name: /\+ Nuovo account 2FA/i }));
-    const fileInput = container.querySelector('#qr-image-input') as HTMLInputElement;
-    const fakePng = new File([new Uint8Array([137, 80, 78, 71])], 'qr.png', { type: 'image/png' });
-    Object.defineProperty(fakePng, 'arrayBuffer', {
-      value: async () => new Uint8Array([137, 80, 78, 71]).buffer,
+    // Reveal recovery codes on-demand & mark one as used
+    fireEvent.click(screen.getByRole('button', { name: 'Mostra codici di recupero' }));
+    expect(await screen.findByText('AAAA-1111')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Segna usato' }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('mark_entry_recovery_code_used', {
+        entryId: 'entry-primary-1',
+        codeId: 'rc-1',
+      });
     });
-    fireEvent.change(fileInput, { target: { files: [fakePng] } });
 
+    // Open New Entry form -> decode QR via native dialog (sourceFilePath) + direct shred
+    fireEvent.click(screen.getByRole('button', { name: '+ Nuova Voce' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Carica immagine QR da disco' }));
+
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('decode_qr_image_offline', {
+        imageBytes: null,
+        sourceFilePath: 'C:\\Temp\\totp-qr.png',
+      });
+    });
     expect(await screen.findByText(/QR decodificato offline: Cloudflare/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /Distruggi immagine QR \(totp-qr\.png\)/i }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('shred_local_file', {
+        filePath: 'C:\\Temp\\totp-qr.png',
+      });
+    });
+    expect(openDialogMock).toHaveBeenCalledTimes(1);
     expect(container.querySelectorAll('[style]').length).toBe(0);
+    confirmSpy.mockRestore();
   });
 
   it('5. SecurityMfaModal (enrollment 2-step QR + conferma 1° TOTP) & BackupRestoreView (Test Restore + Restore)', async () => {
@@ -627,6 +678,186 @@ describe('AQ-Pass v1.1.0 Desktop UI (KeePass 2027 + CSP Strict)', () => {
         }),
       );
     });
+    confirmSpy.mockRestore();
+  });
+
+  it('7. UnlockScreen opt-in "Ricorda percorso file vault (.aqp)": default OFF, solo .aqp, Dimentica percorso', async () => {
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'get_vault_status') return makeStatus({ unlocked: false });
+      if (cmd === 'inspect_vault_policy') {
+        return {
+          vault_id: 'v-optin',
+          format_version: 2,
+          requires_keyfile: false,
+          requires_totp: false,
+          requires_fido2: false,
+          has_erk_recovery: false,
+          memory_kib: 65536,
+          iterations: 3,
+          parallelism: 1,
+        };
+      }
+      if (cmd === 'unlock_vault') {
+        return makeStatus({
+          unlocked: true,
+          vault_id: 'v-optin',
+          vault_path: 'C:\\Vaults\\personale.aqp',
+        });
+      }
+      if (cmd === 'list_folders') return [];
+      if (cmd === 'list_entries_metadata') return [];
+      if (cmd === 'check_autolock') {
+        return { locked: false, reason: null, clipboard_cleared: false, clipboard_clear_failed: false };
+      }
+      return null;
+    });
+
+    const { unmount } = render(<App />);
+
+    const rememberCheckbox = (await screen.findByLabelText(
+      /Ricorda percorso file vault \(\.aqp\)/i,
+    )) as HTMLInputElement;
+    expect(rememberCheckbox.checked).toBe(false);
+    expect(localStorage.length).toBe(0);
+    expect(sessionStorage.length).toBe(0);
+
+    // Non-.aqp extension MUST be rejected by strict validator
+    const pathInput = screen.getByLabelText(/File Vault locale \(\.aqp\)/i) as HTMLInputElement;
+    fireEvent.change(pathInput, { target: { value: 'C:\\Temp\\not-a-vault.txt' } });
+    fireEvent.click(rememberCheckbox);
+    expect(localStorage.length).toBe(0);
+
+    // Uncheck then enter valid .aqp path and opt-in
+    fireEvent.click(rememberCheckbox);
+    fireEvent.change(pathInput, { target: { value: 'C:\\Vaults\\personale.aqp' } });
+    fireEvent.click(rememberCheckbox);
+    expect(localStorage.getItem('aqpass.last_vault_path')).toBe('C:\\Vaults\\personale.aqp');
+    expect(localStorage.length).toBe(1);
+
+    // Uncheck immediately removes from localStorage
+    fireEvent.click(rememberCheckbox);
+    expect(localStorage.length).toBe(0);
+
+    // Re-check and unlock -> persists ONLY the .aqp path
+    fireEvent.click(rememberCheckbox);
+    fireEvent.change(screen.getByLabelText(/Master Password/i), {
+      target: { value: 'StrongMaster!2027' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Sblocca Vault' }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith(
+        'unlock_vault',
+        expect.objectContaining({ vaultPath: 'C:\\Vaults\\personale.aqp' }),
+      );
+    });
+    expect(localStorage.getItem('aqpass.last_vault_path')).toBe('C:\\Vaults\\personale.aqp');
+    expect(localStorage.length).toBe(1);
+
+    // Re-mount locked UnlockScreen -> restores .aqp path and allows "Dimentica percorso"
+    unmount();
+    render(<App />);
+    const restoredInput = (await screen.findByLabelText(
+      /File Vault locale \(\.aqp\)/i,
+    )) as HTMLInputElement;
+    expect(restoredInput.value).toBe('C:\\Vaults\\personale.aqp');
+    fireEvent.click(screen.getByRole('button', { name: 'Dimentica percorso' }));
+    expect(localStorage.length).toBe(0);
+    expect(restoredInput.value).toBe('');
+  });
+
+  it('8. Chrome Import via dialog nativo (sourceFilePath) e Shred diretto senza riselezione (CERT-ALT-01)', async () => {
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true);
+    openDialogMock.mockResolvedValueOnce('C:\\Temp\\chrome-export.csv');
+
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'get_vault_status') {
+        return makeStatus({ unlocked: true, vault_id: 'v-1', entry_count: 1 });
+      }
+      if (cmd === 'list_folders') return SAMPLE_FOLDERS;
+      if (cmd === 'list_entries_metadata') return SAMPLE_ENTRIES;
+      if (cmd === 'preview_import') {
+        return {
+          source_format: 'ChromeEdgeCsv',
+          total_incoming: 1,
+          new_count: 1,
+          duplicate_count: 0,
+          warning_count: 0,
+          warnings: [],
+          duplicates: [],
+          preview: [
+            {
+              incoming_index: 0,
+              title: 'Example',
+              username: 'user@example.com',
+              urls: ['https://example.com'],
+              folder: null,
+              tags: [],
+              has_totp: false,
+              is_duplicate: false,
+              duplicate_reason: null,
+            },
+          ],
+        };
+      }
+      if (cmd === 'commit_import_entries') {
+        return { added: 1, overwritten: 0, skipped: 0, folders_created: 0 };
+      }
+      if (cmd === 'shred_local_file') {
+        return { bytes_overwritten: 512, deleted: true };
+      }
+      if (cmd === 'check_autolock') {
+        return { locked: false, reason: null, clipboard_cleared: false, clipboard_clear_failed: false };
+      }
+      return null;
+    });
+
+    render(<App />);
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Importa da Chrome' }));
+    fireEvent.change(await screen.findByLabelText(/Profilo Chrome \/ Email \*/i), {
+      target: { value: 'work@gmail.com' },
+    });
+
+    // Pick CSV via native dialog (no JS file read)
+    fireEvent.click(screen.getByRole('button', { name: /Seleziona file CSV Chrome/i }));
+    expect(await screen.findByText(/CSV selezionato: chrome-export\.csv/i)).toBeInTheDocument();
+
+    // Dry-Run preview passes sourceFilePath and fileBytes: null
+    fireEvent.click(screen.getByRole('button', { name: 'Anteprima Dry-Run Zero-Secret' }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('preview_import', {
+        format: 'ChromeEdgeCsv',
+        fileBytes: null,
+        importPassword: null,
+        importKeyfileBytes: null,
+        chromeProfileLabel: 'work@gmail.com',
+        sourceFilePath: 'C:\\Temp\\chrome-export.csv',
+      });
+    });
+
+    // Commit import passes sourceFilePath and fileBytes: null
+    fireEvent.click(screen.getByRole('button', { name: /Importa in Chrome — work@gmail\.com/i }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('commit_import_entries', {
+        format: 'ChromeEdgeCsv',
+        fileBytes: null,
+        importPassword: null,
+        importKeyfileBytes: null,
+        duplicatePolicy: 'Skip',
+        chromeProfileLabel: 'work@gmail.com',
+        sourceFilePath: 'C:\\Temp\\chrome-export.csv',
+      });
+    });
+
+    // Direct shred uses the same sourceFilePath without opening a second dialog
+    fireEvent.click(screen.getByRole('button', { name: 'Distruggi CSV sorgente (Shred)' }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('shred_local_file', {
+        filePath: 'C:\\Temp\\chrome-export.csv',
+      });
+    });
+    expect(openDialogMock).toHaveBeenCalledTimes(1);
+    expect(await screen.findByText(/File CSV distrutto con successo/i)).toBeInTheDocument();
     confirmSpy.mockRestore();
   });
 });

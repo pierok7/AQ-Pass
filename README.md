@@ -1,4 +1,4 @@
-# AQ-Pass v1.1.0
+# AQ-Pass v1.2.0
 
 **AQ-Pass** is a **100% offline, local-first desktop password manager** built with **Tauri v2**, **Rust**, and a **Zero-Secret React/TypeScript UI**. Designed with KeePass-grade cryptography, strict OS/process isolation, and zero network exposure (`network_exposure: "none"`), AQ-Pass keeps your credentials, TOTP authenticators, and recovery codes strictly on your machine — with no cloud sync, no telemetry, and no auto-updaters.
 
@@ -25,18 +25,20 @@
 
 ---
 
-## Features ("KeePass 2027" Edition — v1.1.0)
+## Features ("KeePass 2027" Edition — v1.2.0)
 
 - **Multi-Manager Importer (7 Managers / 11 Formats) & Encrypted Export:**
   - Safe 4-stage pipeline (`Parse -> Normalize -> Zero-Secret Dry-Run & Deduplication -> Atomic Commit`).
   - Supported imports: **Google Password Manager** (CSV), **iCloud Keychain** (CSV), **KeePass** (KDBX 3/4 + 2.x XML), **Bitwarden** (JSON + CSV), **1Password** (1PUX + CSV), **Dashlane** (JSON + CSV), **Chrome / Edge** (CSV).
   - Encrypted export to native **`.aqp`** (AEAD) and **`.kdbx`** (KDBX 4), plus guarded plaintext export (disabled by default behind `PlaintextExportGuard`).
-- **Integrated Offline Authenticator (TOTP):**
-  - Built-in RFC 6238 TOTP generator with live countdown and one-click secure copy.
-  - **Offline QR Code Decoding** (`image` + `rqrr` in Rust) from local PNG/JPEG/WebP/BMP screenshots — zero external QR APIs.
-  - **Account Recovery Codes** vaulting per entry with used/unused tracking policies.
-- **Isolated Chrome / Edge CSV Import & Secure Shredding:**
-  - Import credentials exported from Chrome/Edge CSV files into an isolated `ChromeProfile` namespace, with secure file shredding (`shred`) of the plaintext CSV afterwards.
+- **Integrated Per-Entry Offline 2FA / TOTP & Recovery Codes:**
+  - Built-in RFC 6238 TOTP generator with live countdown and one-click `Win+V`-safe copy directly inside each entry's detail card.
+  - **Offline QR Code Decoding** (`image` + `rqrr` in Rust) from local PNG/JPEG/WebP/BMP files (with direct post-decode file shredding) or `Ctrl+V`/drag-and-drop — zero external QR APIs.
+  - **Account Recovery Codes** vaulting per entry with used/unused tracking policies and low-code (`<= 2`) alerts.
+- **Isolated Chrome / Edge CSV Import & Direct Secure Shredding:**
+  - Import credentials exported from Chrome/Edge CSV files into an isolated `ChromeProfile` namespace via native dialog, with direct CSPRNG + zero-pass file shredding (`shred`) of the plaintext CSV afterwards.
+- **Opt-In Vault Path Memory:**
+  - Optional *"Ricorda percorso file vault (.aqp)"* toggle (default OFF) with strict `.aqp` validation and one-click *"Dimentica percorso"* — never stores keyfiles, passwords, or secrets.
 - **Safe Atomic Persistence, Snapshots & Pre-Restore Backups:**
   - Atomic write-temp + `fsync` + replace on every save, encrypted `.aqbackup` snapshots, backward-compatible `AQVault v1 → v2` opening, and automatic `pre-restore-*.aqp.bak` backups before every restore/rollback.
 - **Offline Password & Passphrase Generator:**

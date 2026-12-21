@@ -10,21 +10,33 @@ import type {
 } from '../types';
 import { KeyfileDropZone } from './KeyfileDropZone';
 
-const MAX_IMPORT_UI_BYTES = 50 * 1024 * 1024; // 50 MiB (BAS-03)
-
-const IMPORT_FORMATS: { value: ImportFormat; label: string; requiresPassword?: boolean }[] = [
-  { value: 'GooglePasswordManagerCsv', label: 'Google Password Manager (CSV)' },
-  { value: 'ICloudKeychainCsv', label: 'iCloud Keychain / Safari (CSV)' },
-  { value: 'KeePassKdbx', label: 'KeePass 2.x / KeePassXC (.kdbx)', requiresPassword: true },
-  { value: 'KeePassXml', label: 'KeePass 2.x (XML)' },
-  { value: 'BitwardenJson', label: 'Bitwarden (JSON)' },
-  { value: 'BitwardenCsv', label: 'Bitwarden (CSV)' },
-  { value: 'OnePassword1Pux', label: '1Password (.1pux)' },
-  { value: 'OnePasswordCsv', label: '1Password (CSV)' },
-  { value: 'DashlaneJson', label: 'Dashlane (JSON)' },
-  { value: 'DashlaneCsv', label: 'Dashlane (CSV)' },
-  { value: 'ChromeEdgeCsv', label: 'Chrome / Edge (CSV)' },
+const IMPORT_FORMATS: {
+  value: ImportFormat;
+  label: string;
+  extensions: string[];
+  requiresPassword?: boolean;
+}[] = [
+  { value: 'GooglePasswordManagerCsv', label: 'Google Password Manager (CSV)', extensions: ['csv'] },
+  { value: 'ICloudKeychainCsv', label: 'iCloud Keychain / Safari (CSV)', extensions: ['csv'] },
+  {
+    value: 'KeePassKdbx',
+    label: 'KeePass 2.x / KeePassXC (.kdbx)',
+    extensions: ['kdbx'],
+    requiresPassword: true,
+  },
+  { value: 'KeePassXml', label: 'KeePass 2.x (XML)', extensions: ['xml'] },
+  { value: 'BitwardenJson', label: 'Bitwarden (JSON)', extensions: ['json'] },
+  { value: 'BitwardenCsv', label: 'Bitwarden (CSV)', extensions: ['csv'] },
+  { value: 'OnePassword1Pux', label: '1Password (.1pux)', extensions: ['1pux'] },
+  { value: 'OnePasswordCsv', label: '1Password (CSV)', extensions: ['csv'] },
+  { value: 'DashlaneJson', label: 'Dashlane (JSON)', extensions: ['json'] },
+  { value: 'DashlaneCsv', label: 'Dashlane (CSV)', extensions: ['csv'] },
+  { value: 'ChromeEdgeCsv', label: 'Chrome / Edge (CSV)', extensions: ['csv'] },
 ];
+
+function fileBasename(path: string): string {
+  return path.split(/[\\/]/).pop() || path;
+}
 
 interface ImportExportViewProps {
   onImported: () => Promise<void>;
@@ -34,7 +46,9 @@ export const ImportExportView: React.FC<ImportExportViewProps> = ({ onImported }
   const [format, setFormat] = useState<ImportFormat>('BitwardenJson');
   const [duplicatePolicy, setDuplicatePolicy] = useState<DuplicatePolicy>('Skip');
   const [importPassword, setImportPassword] = useState('');
-  const importFile = useEphemeralBytes();
+  const [sourceFilePath, setSourceFilePath] = useState<string | null>(null);
+  const [shredReady, setShredReady] = useState(false);
+  const [shredNotice, setShredNotice] = useState<string | null>(null);
   const importKeyfile = useEphemeralBytes();
 
   const [report, setReport] = useState<ImportDryRunReport | null>(null);
@@ -50,31 +64,28 @@ export const ImportExportView: React.FC<ImportExportViewProps> = ({ onImported }
 
   const selectedFormatMeta = IMPORT_FORMATS.find((f) => f.value === format);
 
-  const handleImportFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handlePickImportFile = async () => {
     setError(null);
-    setReport(null);
-    setCommitResult(null);
-    const file = e.target.files?.[0];
-    if (!file) return;
-    if (file.size > MAX_IMPORT_UI_BYTES) {
-      setError('Il file selezionato supera il limite massimo consentito (50 MiB).');
-      e.target.value = '';
-      return;
-    }
-    const raw = new Uint8Array(await file.arrayBuffer());
+    setShredNotice(null);
     try {
-      importFile.setBytes(raw);
-    } finally {
-      raw.fill(0);
-      e.target.value = '';
+      const picked = await api.pickImportFilePath(
+        `Seleziona file ${selectedFormatMeta?.label ?? 'da importare'}`,
+        selectedFormatMeta?.extensions ?? ['csv', 'json', 'xml', 'kdbx', '1pux'],
+      );
+      if (!picked) return;
+      setSourceFilePath(picked);
+      setShredReady(false);
+      setReport(null);
+      setCommitResult(null);
+    } catch (err) {
+      setError(String(err));
     }
   };
 
   const handleDryRun = async () => {
     setError(null);
     setCommitResult(null);
-    const bytes = importFile.toArrayForIpc();
-    if (!bytes) {
+    if (!sourceFilePath) {
       setError('Seleziona un file da importare.');
       return;
     }
@@ -83,16 +94,16 @@ export const ImportExportView: React.FC<ImportExportViewProps> = ({ onImported }
     try {
       const res = await api.previewImport({
         format,
-        fileBytes: bytes,
+        fileBytes: null,
         importPassword: importPassword || null,
         importKeyfileBytes: importKfBytes,
-        sourceFilePath: null,
+        sourceFilePath,
       });
       setReport(res);
+      setShredReady(true);
     } catch (err) {
       setError(String(err));
     } finally {
-      bytes.fill(0);
       importKfBytes?.fill(0);
       setBusy(false);
     }
@@ -100,9 +111,8 @@ export const ImportExportView: React.FC<ImportExportViewProps> = ({ onImported }
 
   const handleCommit = async () => {
     setError(null);
-    const bytes = importFile.toArrayForIpc();
-    if (!bytes) {
-      setError('Ricarica il file prima di confermare l\'importazione.');
+    if (!sourceFilePath) {
+      setError('Seleziona il file prima di confermare l\'importazione.');
       return;
     }
     const importKfBytes = importKeyfile.toArrayForIpc();
@@ -110,22 +120,47 @@ export const ImportExportView: React.FC<ImportExportViewProps> = ({ onImported }
     try {
       const res = await api.commitImportEntries({
         format,
-        fileBytes: bytes,
+        fileBytes: null,
         importPassword: importPassword || null,
         importKeyfileBytes: importKfBytes,
         duplicatePolicy,
-        sourceFilePath: null,
+        sourceFilePath,
       });
       setCommitResult(res);
+      setShredReady(true);
       setImportPassword('');
-      importFile.clear();
       importKeyfile.clear();
       await onImported();
     } catch (err) {
       setError(String(err));
     } finally {
-      bytes.fill(0);
       importKfBytes?.fill(0);
+      setBusy(false);
+    }
+  };
+
+  const handleShredSourceFile = async () => {
+    setError(null);
+    setShredNotice(null);
+    if (!sourceFilePath) return;
+    try {
+      const confirmed = window.confirm(
+        'Vuoi sovrascrivere con dati casuali ed eliminare definitivamente il file sorgente selezionato?',
+      );
+      if (!confirmed) return;
+      setBusy(true);
+      const res = await api.shredLocalFile(sourceFilePath);
+      setSourceFilePath(null);
+      setShredReady(false);
+      setReport(null);
+      setShredNotice(
+        res.deleted
+          ? `File sorgente distrutto con successo (${res.bytes_overwritten} byte sovrascritti con CSPRNG + zeri ed eliminati).`
+          : `File sorgente sovrascritto (${res.bytes_overwritten} byte), ma la rimozione dal disco non è stata confermata.`,
+      );
+    } catch (err) {
+      setError(String(err));
+    } finally {
       setBusy(false);
     }
   };
@@ -191,6 +226,9 @@ export const ImportExportView: React.FC<ImportExportViewProps> = ({ onImported }
               value={format}
               onChange={(e) => {
                 setFormat(e.target.value as ImportFormat);
+                setSourceFilePath(null);
+                setShredReady(false);
+                setShredNotice(null);
                 setReport(null);
                 setCommitResult(null);
               }}
@@ -223,21 +261,24 @@ export const ImportExportView: React.FC<ImportExportViewProps> = ({ onImported }
         </div>
 
         <div className="field-group">
-          <label htmlFor="import-file-input" className="field-label">
-            File da importare (solo RAM, max 50 MiB)
-          </label>
-          <input
-            id="import-file-input"
-            type="file"
-            className="file-input"
-            onChange={(e) => void handleImportFile(e)}
-            disabled={busy}
-          />
-          {importFile.hasBytes && (
-            <span className="status-pill status-pill-ok">
-              File caricato in memoria ({importFile.byteLength} byte)
-            </span>
-          )}
+          <span className="field-label">
+            File da importare (letto direttamente dal backend Rust, max 50 MiB)
+          </span>
+          <div className="actions-row">
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={() => void handlePickImportFile()}
+              disabled={busy}
+            >
+              Seleziona file da importare…
+            </button>
+            {sourceFilePath && (
+              <span className="status-pill status-pill-ok">
+                File selezionato: {fileBasename(sourceFilePath)}
+              </span>
+            )}
+          </div>
         </div>
 
         {selectedFormatMeta?.requiresPassword && (
@@ -273,7 +314,7 @@ export const ImportExportView: React.FC<ImportExportViewProps> = ({ onImported }
             type="button"
             className="btn btn-secondary"
             onClick={() => void handleDryRun()}
-            disabled={busy || !importFile.hasBytes}
+            disabled={busy || !sourceFilePath}
           >
             Anteprima Dry-Run
           </button>
@@ -281,10 +322,20 @@ export const ImportExportView: React.FC<ImportExportViewProps> = ({ onImported }
             type="button"
             className="btn btn-primary"
             onClick={() => void handleCommit()}
-            disabled={busy || !report || !importFile.hasBytes}
+            disabled={busy || !report || !sourceFilePath}
           >
             Conferma Importazione
           </button>
+          {sourceFilePath && shredReady && (
+            <button
+              type="button"
+              className="btn btn-danger"
+              onClick={() => void handleShredSourceFile()}
+              disabled={busy}
+            >
+              Distruggi file sorgente (Shred)
+            </button>
+          )}
         </div>
 
         {report && (
@@ -345,6 +396,12 @@ export const ImportExportView: React.FC<ImportExportViewProps> = ({ onImported }
             Importazione completata: {commitResult.added} aggiunte, {commitResult.overwritten}{' '}
             sovrascritte, {commitResult.skipped} saltate, {commitResult.folders_created} cartelle
             create.
+          </div>
+        )}
+
+        {shredNotice && (
+          <div className="banner banner-ok" role="status">
+            {shredNotice}
           </div>
         )}
       </div>

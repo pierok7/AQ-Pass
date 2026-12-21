@@ -6,6 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [1.2.0] — 2026-12-21
+
+### Fixed
+- **Shredding Allowlist End-to-End (`CERT-ALT-01`):**
+  - Updated `preview_import`, `commit_import_entries`, and `decode_qr_image_offline` to read files directly from the native dialog `sourceFilePath` in the Rust backend (capped `Zeroizing<Vec<u8>>`) and atomically register validated paths in `shreddable_import_files`.
+  - Enabled one-click direct **Shred** in `ChromeImportView`, `ImportExportView`, and `EntryEditorForm` without re-picking files, while keeping `CERT-ALT-01` strict rejection for unregistered paths.
+
+### Changed
+- **Unified Per-Entry 2FA / MFA & Recovery Codes UX:**
+  - Removed the standalone `Authenticator / 2FA` sidebar tab and `AuthenticatorView.tsx` (zero dead code).
+  - Integrated offline QR decoding (native file dialog + direct shred + `Ctrl+V`/drag-and-drop), manual `otpauth://`/Base32 input, live TOTP code with 30s countdown and `Win+V`-safe copy, and per-entry recovery code management (including `<= 2` low-code alerts and policy selector) directly inside `EntryEditorForm` and the entry detail view in `VaultDashboard`.
+
+### Added
+- **Opt-In "Ricorda percorso file vault (.aqp)" (`UnlockScreen`):**
+  - Added an opt-in checkbox (default OFF, `localStorage.length === 0` on fresh start) backed by `aqpass.last_vault_path` with strict `.aqp` extension validation and an explicit **"Dimentica percorso"** button. Never persists keyfiles, passwords, or secrets.
+
+---
+
 ## [1.1.0] — 2026-12-20
 
 ### Security & Hardening (Super Audit — 29/29 Findings Closed)

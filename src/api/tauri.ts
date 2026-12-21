@@ -166,8 +166,14 @@ export const api = {
       currentErk: params.currentErk ?? null,
     }),
 
-  decodeQrImageOffline: (imageBytes: number[]) =>
-    invoke<DecodedQrTotpDto>('decode_qr_image_offline', { imageBytes }),
+  decodeQrImageOffline: (params: {
+    imageBytes?: number[] | null;
+    sourceFilePath?: string | null;
+  }) =>
+    invoke<DecodedQrTotpDto>('decode_qr_image_offline', {
+      imageBytes: params.imageBytes ?? null,
+      sourceFilePath: params.sourceFilePath ?? null,
+    }),
 
   getLiveTotpCodes: () => invoke<LiveTotpCodeDto[]>('get_live_totp_codes'),
 
@@ -177,7 +183,7 @@ export const api = {
   // === Import / Export (3 commands) ===
   previewImport: (params: {
     format: ImportFormat;
-    fileBytes: number[];
+    fileBytes?: number[] | null;
     importPassword: string | null;
     importKeyfileBytes: number[] | null;
     chromeProfileLabel?: string | null;
@@ -185,7 +191,7 @@ export const api = {
   }) =>
     invoke<ImportDryRunReport>('preview_import', {
       format: params.format,
-      fileBytes: params.fileBytes,
+      fileBytes: params.fileBytes ?? null,
       importPassword: params.importPassword,
       importKeyfileBytes: params.importKeyfileBytes,
       chromeProfileLabel: params.chromeProfileLabel ?? null,
@@ -194,7 +200,7 @@ export const api = {
 
   commitImportEntries: (params: {
     format: ImportFormat;
-    fileBytes: number[];
+    fileBytes?: number[] | null;
     importPassword: string | null;
     importKeyfileBytes: number[] | null;
     duplicatePolicy: DuplicatePolicy;
@@ -203,7 +209,7 @@ export const api = {
   }) =>
     invoke<ImportCommitResult>('commit_import_entries', {
       format: params.format,
-      fileBytes: params.fileBytes,
+      fileBytes: params.fileBytes ?? null,
       importPassword: params.importPassword,
       importKeyfileBytes: params.importKeyfileBytes,
       duplicatePolicy: params.duplicatePolicy,
@@ -324,16 +330,32 @@ export const api = {
       return typeof selected === 'string' ? selected : null;
     }),
 
-  pickLocalFileToShred: async (
-    title = 'Seleziona file locale da distruggere (Shred)',
-    extensions: string[] = ['csv', 'json', 'xml', 'png', 'jpg', 'jpeg', 'webp', 'bmp'],
+  pickImportFilePath: async (
+    title = 'Seleziona file da importare',
+    extensions: string[] = ['csv', 'json', 'xml', 'kdbx', '1pux'],
   ): Promise<string | null> =>
     withNativeDialogFocusRestore(async () => {
       const selected = await open({
         title,
         multiple: false,
         directory: false,
-        filters: [{ name: 'File sorgente', extensions }],
+        filters: [{ name: 'File importazione', extensions }],
+      });
+      return typeof selected === 'string' ? selected : null;
+    }),
+
+  pickQrImageFilePath: async (): Promise<string | null> =>
+    withNativeDialogFocusRestore(async () => {
+      const selected = await open({
+        title: 'Seleziona immagine QR TOTP (PNG/JPEG/WebP/BMP)',
+        multiple: false,
+        directory: false,
+        filters: [
+          {
+            name: 'Immagine QR (PNG/JPEG/WebP/BMP)',
+            extensions: ['png', 'jpg', 'jpeg', 'webp', 'bmp'],
+          },
+        ],
       });
       return typeof selected === 'string' ? selected : null;
     }),

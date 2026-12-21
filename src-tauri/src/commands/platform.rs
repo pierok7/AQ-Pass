@@ -6,7 +6,7 @@ use aq_crypto::generate_random_bytes;
 use tauri::State;
 
 use crate::dto::{AutoLockCheckResult, ShredResultDto};
-use crate::path_guard::{validate_local_path, PathPolicy};
+use crate::path_guard::{canonical_or_normalized_path, validate_local_path, PathPolicy};
 use crate::state::{format_lock_reason, AppState};
 
 pub fn generate_password_core(
@@ -160,6 +160,7 @@ pub async fn shred_local_file(
     file_path: String,
 ) -> Result<ShredResultDto, String> {
     let validated = validate_local_path(&file_path, PathPolicy::ImportOrShredFile)?;
+    let canonical_key = canonical_or_normalized_path(&validated);
 
     {
         let mut core = state.lock_core()?;
@@ -184,8 +185,38 @@ pub async fn shred_local_file(
     .map_err(|e| format!("Errore task shredding: {e}"))??;
 
     if let Ok(mut core) = state.lock_core() {
-        core.remove_shreddable_import_file(&validated);
+        core.remove_shreddable_import_file(&canonical_key);
     }
+
+    Ok(ShredResultDto {
+        bytes_overwritten,
+        deleted: true,
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn shred_local_file_core<B: aq_platform::ClipboardBackend>(
+    core: &mut crate::state::CoreState<B>,
+    file_path: &str,
+) -> Result<ShredResultDto, String> {
+    let validated = validate_local_path(file_path, PathPolicy::ImportOrShredFile)?;
+    let canonical_key = canonical_or_normalized_path(&validated);
+
+    if core.session.is_none() {
+        return Err("Vault bloccato".to_owned());
+    }
+    core.autolock.record_activity(Instant::now());
+    if !core.is_shreddable_import_file(&validated) {
+        return Err(
+            "Eliminazione sicura rifiutata: il file non è presente nell'elenco dei file importati in questa sessione"
+                .to_owned(),
+        );
+    }
+
+    let bytes_overwritten =
+        aq_platform::shred_local_file_with_limit(&validated, aq_platform::MAX_SHRED_FILE_BYTES)
+            .map_err(|e| format!("Errore eliminazione sicura file: {e}"))?;
+    core.remove_shreddable_import_file(&canonical_key);
 
     Ok(ShredResultDto {
         bytes_overwritten,

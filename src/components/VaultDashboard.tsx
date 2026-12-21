@@ -3,14 +3,16 @@ import { api } from '../api/tauri';
 import logoDark from '../assets/logo-dark.svg';
 import logoLight from '../assets/logo-light.svg';
 import type {
+  AccountRecoveryCodeDto,
   EntryMetadata,
   EntrySource,
+  LiveTotpCodeDto,
+  RecoveryCodeUsedPolicy,
   RevealedEntrySecret,
   SaveEntryInput,
   VaultFolder,
   VaultStatus,
 } from '../types';
-import { AuthenticatorView } from './AuthenticatorView';
 import { BackupRestoreView } from './BackupRestoreView';
 import { ChromeImportView } from './ChromeImportView';
 import { EntryEditorForm } from './EntryEditorForm';
@@ -18,7 +20,25 @@ import { ImportExportView } from './ImportExportView';
 import { CountdownBar } from './RevealCountdown';
 import { formatProtectionBadge, SecurityMfaModal } from './SecurityMfaModal';
 
-type DashboardTab = 'vault' | 'authenticator' | 'chrome' | 'import_export' | 'backup';
+type DashboardTab = 'vault' | 'chrome' | 'import_export' | 'backup';
+
+function normalizeTotpUri(raw: string, labelTitle: string, labelUser: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.toLowerCase().startsWith('otpauth://')) {
+    return trimmed;
+  }
+  const cleanSecret = trimmed.replace(/\s+/g, '').toUpperCase();
+  const issuer = encodeURIComponent(labelTitle.trim() || 'Account');
+  const account = encodeURIComponent(labelUser.trim() || 'user');
+  return `otpauth://totp/${issuer}:${account}?secret=${cleanSecret}&issuer=${issuer}`;
+}
+
+function parseRecoveryCodesText(text: string): string[] {
+  return text
+    .split(/[\r\n,;]+/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+}
 
 type ScopeFilter =
   | { kind: 'all' }
@@ -75,6 +95,12 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
   const [revealedSecret, setRevealedSecret] = useState<RevealedEntrySecret | null>(null);
   const [editingForm, setEditingForm] = useState<SaveEntryInput | null>(null);
   const [initialFormSnapshot, setInitialFormSnapshot] = useState<string>('');
+  const [pendingRecoveryCodes, setPendingRecoveryCodes] = useState<string>('');
+
+  const [liveTotpCodes, setLiveTotpCodes] = useState<LiveTotpCodeDto[]>([]);
+  const [recoveryCodesOpen, setRecoveryCodesOpen] = useState(false);
+  const [entryRecoveryCodes, setEntryRecoveryCodes] = useState<AccountRecoveryCodeDto[]>([]);
+  const [quickRecoveryText, setQuickRecoveryText] = useState('');
 
   const [newFolderName, setNewFolderName] = useState('');
   const [showSecurityModal, setShowSecurityModal] = useState(false);
@@ -85,8 +111,11 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
 
   const isDirty = useMemo(() => {
     if (!editingForm) return false;
-    return JSON.stringify(editingForm) !== initialFormSnapshot;
-  }, [editingForm, initialFormSnapshot]);
+    return (
+      JSON.stringify(editingForm) !== initialFormSnapshot ||
+      pendingRecoveryCodes.trim().length > 0
+    );
+  }, [editingForm, initialFormSnapshot, pendingRecoveryCodes]);
 
   const refreshData = useCallback(async () => {
     try {
@@ -210,7 +239,11 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
     // MED-07: clear in-memory editingForm & revealed secrets when switching tabs
     setEditingForm(null);
     setInitialFormSnapshot('');
+    setPendingRecoveryCodes('');
     setRevealedSecret(null);
+    setRecoveryCodesOpen(false);
+    setEntryRecoveryCodes([]);
+    setQuickRecoveryText('');
     setError(null);
     setActiveTab(nextTab);
   };
@@ -220,7 +253,11 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
     if (!confirmDiscardIfDirty()) return;
     setEditingForm(null);
     setInitialFormSnapshot('');
+    setPendingRecoveryCodes('');
     setRevealedSecret(null);
+    setRecoveryCodesOpen(false);
+    setEntryRecoveryCodes([]);
+    setQuickRecoveryText('');
     setSelectedEntryId(entryId);
     setError(null);
   };
@@ -231,6 +268,10 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
     const fresh = emptyEntryForm(defaultFolder);
     setActiveTab('vault');
     setRevealedSecret(null);
+    setRecoveryCodesOpen(false);
+    setEntryRecoveryCodes([]);
+    setQuickRecoveryText('');
+    setPendingRecoveryCodes('');
     setEditingForm(fresh);
     setInitialFormSnapshot(JSON.stringify(fresh));
     setError(null);
@@ -243,6 +284,7 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
       // MED-07: includeSensitiveEdit = false hides totp_uri and protected custom fields
       const secret = await api.revealEntrySecret(entryId, false);
       setRevealedSecret(secret);
+      setEntryRecoveryCodes(secret.mfa_recovery_codes);
     } catch (err) {
       setError(String(err));
     } finally {
@@ -270,6 +312,10 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
         favorite: entry.favorite,
       };
       setRevealedSecret(null);
+      setRecoveryCodesOpen(false);
+      setEntryRecoveryCodes([]);
+      setQuickRecoveryText('');
+      setPendingRecoveryCodes('');
       setEditingForm(form);
       setInitialFormSnapshot(JSON.stringify(form));
     } catch (err) {
@@ -285,17 +331,149 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
     setError(null);
     setBusy(true);
     try {
+      const normalizedTotp = editingForm.totp_uri?.trim()
+        ? normalizeTotpUri(editingForm.totp_uri, editingForm.title, editingForm.username)
+        : null;
       const cleanedInput: SaveEntryInput = {
         ...editingForm,
         urls: editingForm.urls.map((u) => u.trim()).filter(Boolean),
+        totp_uri: normalizedTotp,
       };
       const saved = await api.saveEntry(cleanedInput);
+      const pendingCodes = parseRecoveryCodesText(pendingRecoveryCodes);
+      if (pendingCodes.length > 0) {
+        await api.addEntryRecoveryCodes(saved.id, pendingCodes);
+      }
       setEditingForm(null);
       setInitialFormSnapshot('');
+      setPendingRecoveryCodes('');
       setRevealedSecret(null);
+      setRecoveryCodesOpen(false);
+      setEntryRecoveryCodes([]);
       setSelectedEntryId(saved.id);
       setNotice(`Voce "${saved.title}" salvata in modo atomico.`);
       await refreshData();
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  // Live TOTP polling ONLY while viewing an entry that has TOTP configured (ADR-003 §2.2)
+  const selectedHasTotp = Boolean(
+    activeTab === 'vault' && !editingForm && selectedEntry?.has_totp,
+  );
+  useEffect(() => {
+    if (!selectedHasTotp) {
+      setLiveTotpCodes([]);
+      return;
+    }
+    let cancelled = false;
+    const poll = async () => {
+      try {
+        const codes = await api.getLiveTotpCodes();
+        if (!cancelled) {
+          setLiveTotpCodes(Array.isArray(codes) ? codes : []);
+        }
+      } catch {
+        // Ignore transient poll errors on lock
+      }
+    };
+    void poll();
+    const timer = window.setInterval(() => {
+      void poll();
+    }, 1000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [selectedHasTotp, selectedEntryId]);
+
+  const selectedLiveTotp = useMemo(() => {
+    if (!selectedEntry || !Array.isArray(liveTotpCodes)) return null;
+    return liveTotpCodes.find((c) => c.entry_id === selectedEntry.id) ?? null;
+  }, [liveTotpCodes, selectedEntry]);
+
+  const handleCopyLiveTotp = async (entry: EntryMetadata) => {
+    setError(null);
+    try {
+      const res = await api.copyLiveTotpToClipboard(entry.id);
+      setNotice(
+        `Codice TOTP "${entry.title}" copiato (escluso da Win+V). Azzeramento automatico tra ${res.clear_after_secs}s.`,
+      );
+    } catch (err) {
+      setError(String(err));
+    }
+  };
+
+  const handleToggleRecoveryCodes = async (entryId: string) => {
+    if (recoveryCodesOpen) {
+      setRecoveryCodesOpen(false);
+      setEntryRecoveryCodes([]);
+      return;
+    }
+    setError(null);
+    setBusy(true);
+    try {
+      const secret = await api.revealEntrySecret(entryId, false);
+      setEntryRecoveryCodes(secret.mfa_recovery_codes);
+      setRecoveryCodesOpen(true);
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleAddQuickRecoveryCodes = async (entryId: string) => {
+    const lines = parseRecoveryCodesText(quickRecoveryText);
+    if (lines.length === 0) return;
+    setError(null);
+    setBusy(true);
+    try {
+      await api.addEntryRecoveryCodes(entryId, lines);
+      setQuickRecoveryText('');
+      const secret = await api.revealEntrySecret(entryId, false);
+      setEntryRecoveryCodes(secret.mfa_recovery_codes);
+      setRecoveryCodesOpen(true);
+      await refreshData();
+      setNotice(`Aggiunti ${lines.length} codici di recupero alla voce.`);
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleMarkRecoveryCodeUsed = async (entryId: string, codeId: string) => {
+    const deleteMode = status.recovery_code_used_policy === 'delete_permanently';
+    if (deleteMode) {
+      const confirmed = window.confirm(
+        'La policy attiva prevede l\'eliminazione definitiva dei codici usati. Procedere?',
+      );
+      if (!confirmed) return;
+    }
+    setError(null);
+    setBusy(true);
+    try {
+      await api.markEntryRecoveryCodeUsed(entryId, codeId);
+      const secret = await api.revealEntrySecret(entryId, false);
+      setEntryRecoveryCodes(secret.mfa_recovery_codes);
+      await refreshData();
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRecoveryPolicyChange = async (nextPolicy: RecoveryCodeUsedPolicy) => {
+    setError(null);
+    setBusy(true);
+    try {
+      const updated = await api.setRecoveryCodeUsedPolicy(nextPolicy);
+      onStatusUpdated(updated);
     } catch (err) {
       setError(String(err));
     } finally {
@@ -517,16 +695,6 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
             </button>
             <button
               type="button"
-              className={`nav-item ${activeTab === 'authenticator' ? 'nav-item-active' : ''}`}
-              onClick={() => handleTabChange('authenticator')}
-            >
-              <span>Authenticator / 2FA</span>
-              <span className="nav-count">
-                {entries.filter((e) => e.has_totp || e.recovery_codes_total > 0).length}
-              </span>
-            </button>
-            <button
-              type="button"
               className={`nav-item ${activeTab === 'chrome' ? 'nav-item-active' : ''}`}
               onClick={() => handleTabChange('chrome')}
             >
@@ -711,6 +879,8 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
                   form={editingForm}
                   folders={folders}
                   busy={busy}
+                  pendingRecoveryCodes={pendingRecoveryCodes}
+                  onPendingRecoveryCodesChange={setPendingRecoveryCodes}
                   onChange={setEditingForm}
                   onFolderCreated={(created) => setFolders((prev) => [...prev, created])}
                   onSave={(e) => void handleSaveEntry(e)}
@@ -718,6 +888,7 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
                     if (!confirmDiscardIfDirty()) return;
                     setEditingForm(null);
                     setInitialFormSnapshot('');
+                    setPendingRecoveryCodes('');
                   }}
                 />
               ) : selectedEntry ? (
@@ -829,39 +1000,182 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
                     </div>
                   </div>
 
-                  {selectedEntry.has_totp && (
-                    <div className="detail-field-row">
-                      <div className="stack-xs">
-                        <span className="field-label">Codice TOTP 2FA</span>
-                        {revealedSecret &&
-                        revealedSecret.id === selectedEntry.id &&
-                        revealedSecret.current_totp_code ? (
-                          <>
-                            <span className="totp-digits">
-                              {revealedSecret.current_totp_code.slice(0, 3)}{' '}
-                              {revealedSecret.current_totp_code.slice(3)}
-                            </span>
-                            <CountdownBar
-                              remaining={revealedSecret.totp_remaining_secs ?? 30}
-                              total={30}
-                              ariaLabel="Tempo residuo codice TOTP"
-                            />
-                          </>
-                        ) : (
-                          <span className="muted-text">
-                            Configurato (copia diretta o clicca Mostra Segreti)
-                          </span>
-                        )}
+                  <section
+                    className="mfa-entry-section stack-sm"
+                    aria-label="Autenticazione 2FA / MFA e Codici di recupero"
+                  >
+                    <div className="actions-row-between">
+                      <h3>Autenticazione 2FA / MFA &amp; Codici di recupero</h3>
+                      <span className="badge badge-muted">
+                        Codici recupero: {selectedEntry.recovery_codes_remaining}/
+                        {selectedEntry.recovery_codes_total}
+                      </span>
+                    </div>
+
+                    {selectedEntry.has_totp ? (
+                      <div className="totp-live-box stack-xs">
+                        <div className="actions-row-between">
+                          <div className="stack-xs">
+                            <span className="field-label">Codice TOTP 2FA Live</span>
+                            {selectedLiveTotp ? (
+                              <span
+                                className="totp-digits"
+                                aria-label={`Codice TOTP ${selectedEntry.title}`}
+                              >
+                                {selectedLiveTotp.code.slice(0, 3)}{' '}
+                                {selectedLiveTotp.code.slice(3)}
+                              </span>
+                            ) : revealedSecret &&
+                              revealedSecret.id === selectedEntry.id &&
+                              revealedSecret.current_totp_code ? (
+                              <span
+                                className="totp-digits"
+                                aria-label={`Codice TOTP ${selectedEntry.title}`}
+                              >
+                                {revealedSecret.current_totp_code.slice(0, 3)}{' '}
+                                {revealedSecret.current_totp_code.slice(3)}
+                              </span>
+                            ) : (
+                              <span className="muted-text">Generazione codice live...</span>
+                            )}
+                          </div>
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-sm"
+                            onClick={() => void handleCopyLiveTotp(selectedEntry)}
+                            disabled={busy}
+                          >
+                            Copia TOTP
+                          </button>
+                        </div>
+                        <CountdownBar
+                          remaining={
+                            selectedLiveTotp?.remaining_secs ??
+                            revealedSecret?.totp_remaining_secs ??
+                            30
+                          }
+                          total={selectedLiveTotp?.period ?? 30}
+                          ariaLabel="Tempo residuo codice TOTP"
+                        />
                       </div>
+                    ) : (
+                      <p className="muted-text">
+                        Nessun TOTP configurato per questa voce. Clicca Modifica per importare un
+                        QR offline o inserire il segreto Base32.
+                      </p>
+                    )}
+
+                    {selectedEntry.recovery_codes_total > 0 &&
+                      selectedEntry.recovery_codes_remaining <= 2 && (
+                        <div className="banner banner-warn" role="status">
+                          <span className="badge badge-danger" role="status">
+                            Attenzione: solo {selectedEntry.recovery_codes_remaining} codici di
+                            recupero rimasti!
+                          </span>
+                        </div>
+                      )}
+
+                    <div className="actions-row-between">
                       <button
                         type="button"
                         className="btn btn-secondary btn-sm"
-                        onClick={() => void handleCopyField(selectedEntry.id, 'totp', 'Codice TOTP')}
+                        onClick={() => void handleToggleRecoveryCodes(selectedEntry.id)}
+                        disabled={busy}
                       >
-                        Copia TOTP
+                        {recoveryCodesOpen
+                          ? 'Nascondi codici di recupero'
+                          : 'Mostra codici di recupero'}
                       </button>
+
+                      <div className="input-row">
+                        <label htmlFor="recovery-policy-select" className="field-label">
+                          Policy codice usato
+                        </label>
+                        <select
+                          id="recovery-policy-select"
+                          className="select-input"
+                          value={
+                            status.recovery_code_used_policy === 'delete_permanently'
+                              ? 'delete_permanently'
+                              : 'mark_struck_through'
+                          }
+                          onChange={(e) =>
+                            void handleRecoveryPolicyChange(
+                              e.target.value as RecoveryCodeUsedPolicy,
+                            )
+                          }
+                          disabled={busy}
+                        >
+                          <option value="mark_struck_through">Segna come usato (barrato)</option>
+                          <option value="delete_permanently">Elimina definitivamente</option>
+                        </select>
+                      </div>
                     </div>
-                  )}
+
+                    {recoveryCodesOpen && (
+                      <div className="recovery-drawer stack-sm">
+                        {entryRecoveryCodes.length === 0 ? (
+                          <p className="muted-text">
+                            Nessun codice di recupero salvato per questa voce.
+                          </p>
+                        ) : (
+                          <ul className="recovery-list">
+                            {entryRecoveryCodes.map((rc) => (
+                              <li
+                                key={rc.id}
+                                className={`recovery-row ${rc.used_at ? 'recovery-used' : ''}`}
+                              >
+                                <span className="mono-cell">{rc.code}</span>
+                                {rc.used_at ? (
+                                  <span className="badge badge-muted">Usato</span>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    className="btn btn-ghost btn-sm"
+                                    onClick={() =>
+                                      void handleMarkRecoveryCodeUsed(selectedEntry.id, rc.id)
+                                    }
+                                    disabled={busy}
+                                  >
+                                    {status.recovery_code_used_policy === 'delete_permanently'
+                                      ? 'Elimina'
+                                      : 'Segna usato'}
+                                  </button>
+                                )}
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+
+                        <div className="field-group">
+                          <label htmlFor="quick-recovery-codes" className="field-label">
+                            Aggiungi codici di recupero (uno per riga)
+                          </label>
+                          <textarea
+                            id="quick-recovery-codes"
+                            className="textarea-input mono-input"
+                            rows={2}
+                            value={quickRecoveryText}
+                            onChange={(e) => setQuickRecoveryText(e.target.value)}
+                            placeholder="XXXX-1111&#10;YYYY-2222"
+                            autoComplete="off"
+                            spellCheck={false}
+                            disabled={busy}
+                          />
+                          <div className="actions-row">
+                            <button
+                              type="button"
+                              className="btn btn-secondary btn-sm"
+                              onClick={() => void handleAddQuickRecoveryCodes(selectedEntry.id)}
+                              disabled={busy || !quickRecoveryText.trim()}
+                            >
+                              Aggiungi codici
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    )}
+                  </section>
 
                   {selectedEntry.urls.length > 0 && (
                     <div className="field-group">
@@ -937,16 +1251,6 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
               )}
             </main>
           </div>
-        ) : activeTab === 'authenticator' ? (
-          <main className="main-panel">
-            <AuthenticatorView
-              entries={entries}
-              status={status}
-              onStatusUpdated={onStatusUpdated}
-              onRefreshVault={refreshData}
-              onCopyNotice={(msg) => setNotice(msg)}
-            />
-          </main>
         ) : activeTab === 'chrome' ? (
           <main className="main-panel">
             <ChromeImportView onImported={refreshData} />

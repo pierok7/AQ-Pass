@@ -11,6 +11,7 @@
 //! - `CERT-MED-05`: Persists `last_totp_step` on enrollment/rotation confirmation and enforces
 //!   2-step MFA rotation (`begin_mfa_rotation` -> `confirm_mfa_rotation`).
 
+use std::path::Path;
 use std::time::Instant;
 
 use aq_backup::atomic_write_file;
@@ -34,6 +35,9 @@ use crate::commands::{consume_keyfile_bytes, current_unix_secs};
 use crate::dto::{
     CopyResult, DecodedQrTotpDto, LiveTotpCodeDto, MfaEnrollmentBeginResponse,
     MfaEnrollmentConfirmResponse, VaultStatusDto,
+};
+use crate::path_guard::{
+    read_capped_file, validate_local_path, PathPolicy, MAX_QR_IMAGE_BYTES,
 };
 use crate::qr_decode::decode_qr_image_offline_core;
 use crate::state::{
@@ -1246,23 +1250,116 @@ pub async fn confirm_mfa_rotation(
     })
 }
 
+fn load_qr_image_bytes(
+    image_bytes: Option<Zeroizing<Vec<u8>>>,
+    validated_source: Option<&Path>,
+) -> Result<Zeroizing<Vec<u8>>, String> {
+    if let Some(src_path) = validated_source {
+        return read_capped_file(src_path, MAX_QR_IMAGE_BYTES);
+    }
+    let guarded = image_bytes.ok_or_else(|| {
+        "Nessuna immagine QR fornita (specificare image_bytes o source_file_path)".to_owned()
+    })?;
+    if (guarded.len() as u64) > MAX_QR_IMAGE_BYTES {
+        return Err(format!(
+            "Immagine QR troppo grande (limite massimo {} byte)",
+            MAX_QR_IMAGE_BYTES
+        ));
+    }
+    Ok(guarded)
+}
+
 /// Decodes a QR code image (PNG/JPEG/WebP/BMP) 100% offline in RAM.
 /// Requires an active unlocked vault session (`CERT-ALT-02`).
+/// When `source_file_path` is provided, reads the image in Rust with strict path/size guards
+/// (`PathPolicy::ImportOrShredFile`, `MAX_QR_IMAGE_BYTES`) and registers it in the session-scoped
+/// `shreddable_import_files` allowlist ONLY after successful QR decoding (`CERT-ALT-01`).
 #[tauri::command]
 pub async fn decode_qr_image_offline(
     state: State<'_, AppState>,
-    image_bytes: Vec<u8>,
+    image_bytes: Option<Vec<u8>>,
+    source_file_path: Option<String>,
 ) -> Result<DecodedQrTotpDto, String> {
-    {
-        let core = state.lock_core()?;
+    let bytes_guard = image_bytes.map(Zeroizing::new);
+    if let Some(ref guarded) = bytes_guard {
+        if (guarded.len() as u64) > MAX_QR_IMAGE_BYTES {
+            return Err(format!(
+                "Immagine QR troppo grande (limite massimo {} byte)",
+                MAX_QR_IMAGE_BYTES
+            ));
+        }
+    }
+
+    let captured_epoch = {
+        let mut core = state.lock_core()?;
         if core.session.is_none() {
             return Err("Vault bloccato".to_owned());
         }
+        core.autolock.record_activity(Instant::now());
+        core.session_epoch
+    };
+
+    let validated_source = match source_file_path.as_deref().map(str::trim) {
+        Some(raw) if !raw.is_empty() => {
+            Some(validate_local_path(raw, PathPolicy::ImportOrShredFile)?)
+        }
+        _ => None,
+    };
+
+    if validated_source.is_none() && bytes_guard.is_none() {
+        return Err(
+            "Nessuna immagine QR fornita (specificare image_bytes o source_file_path)".to_owned(),
+        );
     }
-    let guarded = Zeroizing::new(image_bytes);
-    tauri::async_runtime::spawn_blocking(move || decode_qr_image_offline_core(guarded))
-        .await
-        .map_err(|e| format!("Errore task decodifica QR offline: {e}"))?
+
+    let source_for_read = validated_source.clone();
+    let decoded = tauri::async_runtime::spawn_blocking(move || {
+        let guarded = load_qr_image_bytes(bytes_guard, source_for_read.as_deref())?;
+        decode_qr_image_offline_core(guarded)
+    })
+    .await
+    .map_err(|e| format!("Errore task decodifica QR offline: {e}"))??;
+
+    // CERT-ALT-01: register validated QR image path in session-scoped shred allowlist
+    // ONLY after successful decoding and if session_epoch has not changed.
+    if let Some(src_path) = validated_source {
+        if let Ok(mut core) = state.lock_core() {
+            if core.session_epoch == captured_epoch && core.session.is_some() {
+                core.register_shreddable_import_file(&src_path);
+            }
+        }
+    }
+
+    Ok(decoded)
+}
+
+#[cfg(test)]
+pub(crate) fn decode_qr_image_from_input_core<B: ClipboardBackend>(
+    core: &mut CoreState<B>,
+    image_bytes: Option<Vec<u8>>,
+    source_file_path: Option<String>,
+) -> Result<DecodedQrTotpDto, String> {
+    let bytes_guard = image_bytes.map(Zeroizing::new);
+    if core.session.is_none() {
+        return Err("Vault bloccato".to_owned());
+    }
+    core.autolock.record_activity(Instant::now());
+
+    let validated_source = match source_file_path.as_deref().map(str::trim) {
+        Some(raw) if !raw.is_empty() => {
+            Some(validate_local_path(raw, PathPolicy::ImportOrShredFile)?)
+        }
+        _ => None,
+    };
+
+    let guarded = load_qr_image_bytes(bytes_guard, validated_source.as_deref())?;
+    let decoded = decode_qr_image_offline_core(guarded)?;
+
+    if let Some(src_path) = validated_source {
+        core.register_shreddable_import_file(&src_path);
+    }
+
+    Ok(decoded)
 }
 
 /// Computes live RFC 6238 TOTP codes for all unlocked vault entries that configure `totp_uri`.

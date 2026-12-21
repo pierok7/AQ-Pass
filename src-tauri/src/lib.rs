@@ -891,6 +891,227 @@ mod integration_tests {
         let unwrapped = aq_crypto::unwrap_pepper_with_erk(&erk, &header.vault_id, &wrapped).unwrap();
         assert_eq!(*unwrapped, pepper);
     }
+
+    fn write_test_qr_png(path: &Path, uri: &str) {
+        let matrix = aq_mfa::generate_qr_matrix(uri).unwrap();
+        let scale = 6u32;
+        let quiet = 4u32;
+        let dim = (matrix.size + 2 * quiet) * scale;
+        let mut img: image::ImageBuffer<image::Luma<u8>, Vec<u8>> =
+            image::ImageBuffer::from_pixel(dim, dim, image::Luma([255u8]));
+        for y in 0..matrix.size {
+            for x in 0..matrix.size {
+                if matrix.modules[(y * matrix.size + x) as usize] {
+                    let px0 = (x + quiet) * scale;
+                    let py0 = (y + quiet) * scale;
+                    for dy in 0..scale {
+                        for dx in 0..scale {
+                            img.put_pixel(px0 + dx, py0 + dy, image::Luma([0u8]));
+                        }
+                    }
+                }
+            }
+        }
+        img.save_with_format(path, image::ImageFormat::Png).unwrap();
+    }
+
+    #[test]
+    fn cert_alt01_import_from_source_path_allowlists_and_shreds_securely() {
+        use aq_importers::{DuplicatePolicy, ImportFormat};
+        use crate::commands::import_export::{commit_import_entries_core, preview_import_core};
+        use crate::commands::platform::shred_local_file_core;
+        use crate::path_guard::MAX_IMPORT_FILE_BYTES;
+
+        let tmp = TempTestDir::new("cert_alt01_import");
+        let vault_path = tmp.path().join("import_shred.aqp");
+        let vault_str = vault_path.to_string_lossy().to_string();
+        let mut core = CoreState::new(InMemoryClipboardBackend::new());
+        let store = InMemoryMfaStore::new();
+
+        create_vault_core(
+            &mut core,
+            &store,
+            &vault_str,
+            "ImportShredMaster!2026".to_owned(),
+            None,
+            false,
+            KdfParams::for_testing(),
+        )
+        .unwrap();
+
+        let csv_path = tmp.path().join("chrome_export.csv");
+        let csv_str = csv_path.to_string_lossy().to_string();
+        fs::write(
+            &csv_path,
+            "name,url,username,password,note\nGitHub,https://github.com,alice,S3cretPass!99,work\n",
+        )
+        .unwrap();
+
+        // 1. Preview from source_file_path (file_bytes: None) -> capped read + allowlist registration
+        let report = preview_import_core(
+            &mut core,
+            ImportFormat::ChromeEdgeCsv,
+            None,
+            None,
+            None,
+            Some("Profilo Lavoro".to_owned()),
+            Some(csv_str.clone()),
+        )
+        .unwrap();
+        assert_eq!(report.total_incoming, 1);
+        assert!(core.is_shreddable_import_file(&csv_path));
+
+        // 2. Commit from source_file_path (file_bytes: None)
+        let commit = commit_import_entries_core(
+            &mut core,
+            ImportFormat::ChromeEdgeCsv,
+            None,
+            None,
+            None,
+            DuplicatePolicy::Skip,
+            Some("Profilo Lavoro".to_owned()),
+            Some(csv_str.clone()),
+        )
+        .unwrap();
+        assert_eq!(commit.added, 1);
+        assert!(core.is_shreddable_import_file(&csv_path));
+
+        // 3. Shred registered file -> PASS & deleted from disk
+        let shred = shred_local_file_core(&mut core, &csv_str).unwrap();
+        assert!(shred.deleted);
+        assert!(shred.bytes_overwritten > 0);
+        assert!(!csv_path.exists());
+
+        // 4. Re-creating a file at the same path MUST fail shred (entry removed from allowlist)
+        fs::write(&csv_path, "name,url,username,password\n").unwrap();
+        assert!(shred_local_file_core(&mut core, &csv_str).is_err());
+        assert!(csv_path.exists());
+
+        // 5. Unregistered file MUST be refused (CERT-ALT-01 preserved)
+        let unregistered = tmp.path().join("other.csv");
+        fs::write(&unregistered, "name,url,username,password\n").unwrap();
+        assert!(
+            shred_local_file_core(&mut core, &unregistered.to_string_lossy()).is_err()
+        );
+        assert!(unregistered.exists());
+
+        // 6. Oversized file (> 50 MiB) and UNC / traversal paths MUST fail BEFORE registration
+        let oversized = tmp.path().join("huge.csv");
+        let f = fs::File::create(&oversized).unwrap();
+        f.set_len(MAX_IMPORT_FILE_BYTES + 1).unwrap();
+        drop(f);
+        assert!(preview_import_core(
+            &mut core,
+            ImportFormat::ChromeEdgeCsv,
+            None,
+            None,
+            None,
+            None,
+            Some(oversized.to_string_lossy().to_string()),
+        )
+        .is_err());
+        assert!(!core.is_shreddable_import_file(&oversized));
+
+        assert!(preview_import_core(
+            &mut core,
+            ImportFormat::ChromeEdgeCsv,
+            None,
+            None,
+            None,
+            None,
+            Some(r"\\server\share\passwords.csv".to_owned()),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn cert_alt01_decode_qr_from_source_path_allowlists_shreds_and_clears_on_lock() {
+        use crate::commands::mfa::decode_qr_image_from_input_core;
+        use crate::commands::platform::shred_local_file_core;
+        use crate::path_guard::MAX_QR_IMAGE_BYTES;
+
+        let tmp = TempTestDir::new("cert_alt01_qr");
+        let vault_path = tmp.path().join("qr_shred.aqp");
+        let vault_str = vault_path.to_string_lossy().to_string();
+        let mut core = CoreState::new(InMemoryClipboardBackend::new());
+        let store = InMemoryMfaStore::new();
+
+        create_vault_core(
+            &mut core,
+            &store,
+            &vault_str,
+            "QrShredMaster!2026".to_owned(),
+            None,
+            false,
+            KdfParams::for_testing(),
+        )
+        .unwrap();
+
+        // 1. Valid QR PNG -> decode_qr_image_from_input_core succeeds & registers in allowlist
+        let qr_path = tmp.path().join("totp_qr.png");
+        let qr_str = qr_path.to_string_lossy().to_string();
+        let uri = "otpauth://totp/GitHub:alice@example.local?secret=JBSWY3DPEHPK3PXP&issuer=GitHub&algorithm=SHA1&digits=6&period=30";
+        write_test_qr_png(&qr_path, uri);
+
+        let decoded = decode_qr_image_from_input_core(&mut core, None, Some(qr_str.clone()))
+            .unwrap();
+        assert_eq!(decoded.otpauth_uri, uri);
+        assert_eq!(decoded.issuer.as_deref(), Some("GitHub"));
+        assert!(core.is_shreddable_import_file(&qr_path));
+
+        // 2. Shred registered QR PNG -> PASS & deleted
+        let shred = shred_local_file_core(&mut core, &qr_str).unwrap();
+        assert!(shred.deleted);
+        assert!(!qr_path.exists());
+
+        // 3. Corrupt / non-QR PNG -> ERR & NOT registered in allowlist
+        let bad_png = tmp.path().join("corrupt.png");
+        fs::write(&bad_png, b"not-a-valid-png").unwrap();
+        assert!(decode_qr_image_from_input_core(
+            &mut core,
+            None,
+            Some(bad_png.to_string_lossy().to_string()),
+        )
+        .is_err());
+        assert!(!core.is_shreddable_import_file(&bad_png));
+        assert!(shred_local_file_core(&mut core, &bad_png.to_string_lossy()).is_err());
+
+        // 4. Oversized PNG (> 10 MiB) -> ERR & NOT registered in allowlist
+        let huge_png = tmp.path().join("huge.png");
+        let f = fs::File::create(&huge_png).unwrap();
+        f.set_len(MAX_QR_IMAGE_BYTES + 1).unwrap();
+        drop(f);
+        assert!(decode_qr_image_from_input_core(
+            &mut core,
+            None,
+            Some(huge_png.to_string_lossy().to_string()),
+        )
+        .is_err());
+        assert!(!core.is_shreddable_import_file(&huge_png));
+
+        // 5. lock_vault clears shreddable_import_files -> shred refused after unlock
+        let qr_path2 = tmp.path().join("totp_qr_2.png");
+        let qr_str2 = qr_path2.to_string_lossy().to_string();
+        write_test_qr_png(&qr_path2, uri);
+        decode_qr_image_from_input_core(&mut core, None, Some(qr_str2.clone())).unwrap();
+        assert!(core.is_shreddable_import_file(&qr_path2));
+
+        core.lock_now(LockReason::Manual);
+        assert!(core.shreddable_import_files.is_empty());
+        assert!(shred_local_file_core(&mut core, &qr_str2).is_err());
+
+        unlock_vault_core(
+            &mut core,
+            &store,
+            &vault_str,
+            "QrShredMaster!2026".to_owned(),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(shred_local_file_core(&mut core, &qr_str2).is_err());
+    }
 }
 
 #[cfg(all(test, feature = "custom-protocol"))]

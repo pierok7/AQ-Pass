@@ -246,6 +246,7 @@ impl<B: ClipboardBackend> CoreState<B> {
     }
 
     pub fn remove_shreddable_import_file(&mut self, path: &Path) {
+        self.shreddable_import_files.remove(path);
         let canon = canonical_or_normalized_path(path);
         self.shreddable_import_files.remove(&canon);
     }

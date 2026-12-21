@@ -1,18 +1,20 @@
 import React, { useState } from 'react';
 import { api } from '../api/tauri';
-import { useEphemeralBytes } from '../hooks/useEphemeralBytes';
 import type { DuplicatePolicy, ImportCommitResult, ImportDryRunReport } from '../types';
-
-const MAX_IMPORT_UI_BYTES = 50 * 1024 * 1024; // 50 MiB
 
 interface ChromeImportViewProps {
   onImported: () => Promise<void>;
 }
 
+function fileBasename(path: string): string {
+  return path.split(/[\\/]/).pop() || path;
+}
+
 export const ChromeImportView: React.FC<ChromeImportViewProps> = ({ onImported }) => {
   const [profileLabel, setProfileLabel] = useState('');
   const [duplicatePolicy, setDuplicatePolicy] = useState<DuplicatePolicy>('Skip');
-  const csvBuffer = useEphemeralBytes();
+  const [sourceFilePath, setSourceFilePath] = useState<string | null>(null);
+  const [shredReady, setShredReady] = useState(false);
 
   const [report, setReport] = useState<ImportDryRunReport | null>(null);
   const [commitResult, setCommitResult] = useState<ImportCommitResult | null>(null);
@@ -20,23 +22,21 @@ export const ChromeImportView: React.FC<ChromeImportViewProps> = ({ onImported }
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const handleFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handlePickCsv = async () => {
     setError(null);
-    setReport(null);
-    setCommitResult(null);
-    const file = e.target.files?.[0];
-    if (!file) return;
-    if (file.size > MAX_IMPORT_UI_BYTES) {
-      setError('Il file CSV supera il limite massimo di 50 MiB.');
-      e.target.value = '';
-      return;
-    }
-    const raw = new Uint8Array(await file.arrayBuffer());
+    setShredNotice(null);
     try {
-      csvBuffer.setBytes(raw);
-    } finally {
-      raw.fill(0);
-      e.target.value = '';
+      const picked = await api.pickImportFilePath(
+        'Seleziona il file CSV esportato da Chrome',
+        ['csv'],
+      );
+      if (!picked) return;
+      setSourceFilePath(picked);
+      setShredReady(false);
+      setReport(null);
+      setCommitResult(null);
+    } catch (err) {
+      setError(String(err));
     }
   };
 
@@ -47,8 +47,7 @@ export const ChromeImportView: React.FC<ChromeImportViewProps> = ({ onImported }
       setError('Inserisci un profilo o email Chrome (es. nome@gmail.com) per isolare il namespace.');
       return;
     }
-    const bytes = csvBuffer.toArrayForIpc();
-    if (!bytes) {
+    if (!sourceFilePath) {
       setError('Seleziona prima il file CSV esportato da Chrome.');
       return;
     }
@@ -56,17 +55,17 @@ export const ChromeImportView: React.FC<ChromeImportViewProps> = ({ onImported }
     try {
       const dryRun = await api.previewImport({
         format: 'ChromeEdgeCsv',
-        fileBytes: bytes,
+        fileBytes: null,
         importPassword: null,
         importKeyfileBytes: null,
         chromeProfileLabel: profileLabel.trim(),
-        sourceFilePath: null,
+        sourceFilePath,
       });
       setReport(dryRun);
+      setShredReady(true);
     } catch (err) {
       setError(String(err));
     } finally {
-      bytes.fill(0);
       setBusy(false);
     }
   };
@@ -77,29 +76,27 @@ export const ChromeImportView: React.FC<ChromeImportViewProps> = ({ onImported }
       setError('Inserisci il profilo Chrome di destinazione.');
       return;
     }
-    const bytes = csvBuffer.toArrayForIpc();
-    if (!bytes) {
-      setError('Ricarica il file CSV prima di confermare.');
+    if (!sourceFilePath) {
+      setError('Seleziona il file CSV prima di confermare.');
       return;
     }
     setBusy(true);
     try {
       const res = await api.commitImportEntries({
         format: 'ChromeEdgeCsv',
-        fileBytes: bytes,
+        fileBytes: null,
         importPassword: null,
         importKeyfileBytes: null,
         duplicatePolicy,
         chromeProfileLabel: profileLabel.trim(),
-        sourceFilePath: null,
+        sourceFilePath,
       });
       setCommitResult(res);
-      csvBuffer.clear();
+      setShredReady(true);
       await onImported();
     } catch (err) {
       setError(String(err));
     } finally {
-      bytes.fill(0);
       setBusy(false);
     }
   };
@@ -107,18 +104,20 @@ export const ChromeImportView: React.FC<ChromeImportViewProps> = ({ onImported }
   const handleShredCsv = async () => {
     setError(null);
     setShredNotice(null);
+    if (!sourceFilePath) {
+      setError('Seleziona ed esegui prima l\'anteprima o l\'importazione del file CSV da distruggere.');
+      return;
+    }
     try {
-      const pickedPath = await api.pickLocalFileToShred(
-        'Seleziona il CSV esportato da Chrome da distruggere',
-        ['csv'],
-      );
-      if (!pickedPath) return;
       const confirmed = window.confirm(
-        'Vuoi sovrascrivere con dati casuali ed eliminare definitivamente il file CSV selezionato?',
+        'Vuoi sovrascrivere con dati casuali ed eliminare definitivamente il file CSV sorgente selezionato?',
       );
       if (!confirmed) return;
       setBusy(true);
-      const res = await api.shredLocalFile(pickedPath);
+      const res = await api.shredLocalFile(sourceFilePath);
+      setSourceFilePath(null);
+      setShredReady(false);
+      setReport(null);
       setShredNotice(
         res.deleted
           ? `File CSV distrutto con successo (${res.bytes_overwritten} byte sovrascritti con CSPRNG + zeri ed eliminati).`
@@ -190,22 +189,24 @@ export const ChromeImportView: React.FC<ChromeImportViewProps> = ({ onImported }
         </div>
 
         <div className="field-group">
-          <label htmlFor="chrome-csv-file" className="field-label">
-            File CSV Chrome (caricato solo in RAM, max 50 MiB)
-          </label>
-          <input
-            id="chrome-csv-file"
-            type="file"
-            accept=".csv,text/csv"
-            className="file-input"
-            onChange={(e) => void handleFileSelect(e)}
-            disabled={busy}
-          />
-          {csvBuffer.hasBytes && (
-            <span className="status-pill status-pill-ok">
-              CSV caricato in memoria ({csvBuffer.byteLength} byte)
-            </span>
-          )}
+          <span className="field-label">
+            File CSV Chrome (letto direttamente dal backend Rust, max 50 MiB)
+          </span>
+          <div className="actions-row">
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={() => void handlePickCsv()}
+              disabled={busy}
+            >
+              Seleziona file CSV Chrome…
+            </button>
+            {sourceFilePath && (
+              <span className="status-pill status-pill-ok">
+                CSV selezionato: {fileBasename(sourceFilePath)}
+              </span>
+            )}
+          </div>
         </div>
 
         <div className="actions-row">
@@ -213,7 +214,7 @@ export const ChromeImportView: React.FC<ChromeImportViewProps> = ({ onImported }
             type="button"
             className="btn btn-secondary"
             onClick={() => void handlePreview()}
-            disabled={busy || !csvBuffer.hasBytes}
+            disabled={busy || !sourceFilePath}
           >
             Anteprima Dry-Run Zero-Secret
           </button>
@@ -221,7 +222,7 @@ export const ChromeImportView: React.FC<ChromeImportViewProps> = ({ onImported }
             type="button"
             className="btn btn-primary"
             onClick={() => void handleCommit()}
-            disabled={busy || !report || !csvBuffer.hasBytes}
+            disabled={busy || !report || !sourceFilePath}
           >
             Importa in Chrome — {profileLabel.trim() || 'Profilo'}
           </button>
@@ -308,7 +309,7 @@ export const ChromeImportView: React.FC<ChromeImportViewProps> = ({ onImported }
             type="button"
             className="btn btn-danger"
             onClick={() => void handleShredCsv()}
-            disabled={busy}
+            disabled={busy || !sourceFilePath || !shredReady}
           >
             Distruggi CSV sorgente (Shred)
           </button>

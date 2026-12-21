@@ -1,12 +1,25 @@
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { api } from '../api/tauri';
-import type { CustomFieldDto, SaveEntryInput, VaultFolder } from '../types';
+import type {
+  CustomFieldDto,
+  DecodedQrTotpDto,
+  SaveEntryInput,
+  VaultFolder,
+} from '../types';
 import { PasswordStrengthMeter } from './RevealCountdown';
+
+const MAX_QR_IMAGE_BYTES = 10 * 1024 * 1024; // 10 MiB
+
+function fileBasename(path: string): string {
+  return path.split(/[\\/]/).pop() || path;
+}
 
 export interface EntryEditorFormProps {
   form: SaveEntryInput;
   folders: VaultFolder[];
   busy: boolean;
+  pendingRecoveryCodes: string;
+  onPendingRecoveryCodesChange: (value: string) => void;
   onChange: (next: SaveEntryInput) => void;
   onFolderCreated: (folder: VaultFolder) => void;
   onSave: (e: React.FormEvent) => void;
@@ -17,19 +30,134 @@ export const EntryEditorForm: React.FC<EntryEditorFormProps> = ({
   form,
   folders,
   busy,
+  pendingRecoveryCodes,
+  onPendingRecoveryCodesChange,
   onChange,
   onFolderCreated,
   onSave,
   onCancel,
 }) => {
   const [showPassword, setShowPassword] = useState(false);
+  const [showTotpUri, setShowTotpUri] = useState(false);
   const [showInlineFolder, setShowInlineFolder] = useState(false);
   const [inlineFolderName, setInlineFolderName] = useState('');
   const [inlineFolderBusy, setInlineFolderBusy] = useState(false);
   const [inlineError, setInlineError] = useState<string | null>(null);
   const [tagsText, setTagsText] = useState(form.tags.join(', '));
 
+  const [qrSourcePath, setQrSourcePath] = useState<string | null>(null);
+  const [decodedQr, setDecodedQr] = useState<DecodedQrTotpDto | null>(null);
+  const [draggingQr, setDraggingQr] = useState(false);
+  const [qrBusy, setQrBusy] = useState(false);
+  const [shredNotice, setShredNotice] = useState<string | null>(null);
+
   const urlsList = form.urls.length > 0 ? form.urls : [''];
+
+  const applyDecodedQr = useCallback(
+    (decoded: DecodedQrTotpDto) => {
+      setDecodedQr(decoded);
+      onChange({
+        ...form,
+        totp_uri: decoded.otpauth_uri,
+        title: form.title.trim() ? form.title : decoded.issuer || form.title,
+        username: form.username.trim() ? form.username : decoded.account_name || form.username,
+      });
+    },
+    [form, onChange],
+  );
+
+  const handlePickQrImage = async () => {
+    setInlineError(null);
+    setShredNotice(null);
+    try {
+      const pickedPath = await api.pickQrImageFilePath();
+      if (!pickedPath) return;
+      setQrBusy(true);
+      const decoded = await api.decodeQrImageOffline({
+        imageBytes: null,
+        sourceFilePath: pickedPath,
+      });
+      setQrSourcePath(pickedPath);
+      applyDecodedQr(decoded);
+    } catch (err) {
+      setInlineError(String(err));
+    } finally {
+      setQrBusy(false);
+    }
+  };
+
+  const decodeQrFromFile = useCallback(
+    async (file: File) => {
+      setInlineError(null);
+      setShredNotice(null);
+      if (file.size > MAX_QR_IMAGE_BYTES) {
+        setInlineError('Immagine QR troppo grande (limite massimo 10 MiB).');
+        return;
+      }
+      setQrBusy(true);
+      const raw = new Uint8Array(await file.arrayBuffer());
+      const imageBytes = Array.from(raw);
+      try {
+        const decoded = await api.decodeQrImageOffline({
+          imageBytes,
+          sourceFilePath: null,
+        });
+        setQrSourcePath(null);
+        applyDecodedQr(decoded);
+      } catch (err) {
+        setInlineError(String(err));
+      } finally {
+        raw.fill(0);
+        imageBytes.fill(0);
+        setQrBusy(false);
+      }
+    },
+    [applyDecodedQr],
+  );
+
+  useEffect(() => {
+    const onPaste = (e: ClipboardEvent) => {
+      const items = e.clipboardData?.items;
+      if (!items) return;
+      for (let i = 0; i < items.length; i += 1) {
+        const item = items[i];
+        if (item.type.startsWith('image/')) {
+          const file = item.getAsFile();
+          if (file) {
+            e.preventDefault();
+            void decodeQrFromFile(file);
+            return;
+          }
+        }
+      }
+    };
+    window.addEventListener('paste', onPaste);
+    return () => window.removeEventListener('paste', onPaste);
+  }, [decodeQrFromFile]);
+
+  const handleShredQrImage = async () => {
+    if (!qrSourcePath) return;
+    setInlineError(null);
+    setShredNotice(null);
+    const confirmed = window.confirm(
+      'Vuoi sovrascrivere con byte casuali ed eliminare definitivamente l\'immagine QR sorgente?',
+    );
+    if (!confirmed) return;
+    setQrBusy(true);
+    try {
+      const res = await api.shredLocalFile(qrSourcePath);
+      setQrSourcePath(null);
+      setShredNotice(
+        res.deleted
+          ? `Immagine QR distrutta con successo (${res.bytes_overwritten} byte sovrascritti ed eliminati).`
+          : `Immagine QR sovrascritta (${res.bytes_overwritten} byte), ma la rimozione dal disco non è stata confermata.`,
+      );
+    } catch (err) {
+      setInlineError(String(err));
+    } finally {
+      setQrBusy(false);
+    }
+  };
 
   const handleGeneratePassword = async () => {
     setInlineError(null);
@@ -302,23 +430,116 @@ export const EntryEditorForm: React.FC<EntryEditorFormProps> = ({
         </div>
       </div>
 
-      <div className="field-group">
-        <label htmlFor="entry-totp-uri" className="field-label">
-          URI TOTP (otpauth://...) opzionale
-        </label>
-        <input
-          id="entry-totp-uri"
-          type="password"
-          className="text-input mono-input"
-          value={form.totp_uri ?? ''}
-          onChange={(e) =>
-            onChange({ ...form, totp_uri: e.target.value.trim() ? e.target.value : null })
-          }
-          placeholder="otpauth://totp/Servizio:utente?secret=..."
-          autoComplete="off"
-          spellCheck={false}
-          disabled={busy}
-        />
+      <div className="mfa-entry-section stack-sm">
+        <div className="actions-row-between">
+          <h3>Autenticazione 2FA / MFA &amp; Codici di recupero</h3>
+          <span className="badge badge-muted">100% Offline</span>
+        </div>
+
+        <div
+          className={`dropzone ${draggingQr ? 'dropzone-active' : ''}`}
+          onDragOver={(e) => {
+            e.preventDefault();
+            setDraggingQr(true);
+          }}
+          onDragLeave={() => setDraggingQr(false)}
+          onDrop={(e) => {
+            e.preventDefault();
+            setDraggingQr(false);
+            const file = e.dataTransfer.files?.[0];
+            if (file) {
+              void decodeQrFromFile(file);
+            }
+          }}
+        >
+          <div className="actions-row-between">
+            <span className="muted-text">
+              Trascina un&apos;immagine QR qui, incolla con Ctrl+V oppure carica da disco (decodifica
+              locale Rust).
+            </span>
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={() => void handlePickQrImage()}
+              disabled={busy || qrBusy}
+            >
+              {qrBusy ? 'Decodifica QR...' : 'Carica immagine QR da disco'}
+            </button>
+          </div>
+        </div>
+
+        {decodedQr && (
+          <div className="banner banner-ok stack-xs" role="status">
+            <div className="actions-row-between">
+              <span>
+                QR decodificato offline: {decodedQr.issuer ?? 'Account'} ({decodedQr.account_name}) —{' '}
+                {decodedQr.algorithm}/{decodedQr.digits} cifre/{decodedQr.period}s
+              </span>
+              {qrSourcePath && (
+                <button
+                  type="button"
+                  className="btn btn-danger btn-sm"
+                  onClick={() => void handleShredQrImage()}
+                  disabled={busy || qrBusy}
+                >
+                  Distruggi immagine QR ({fileBasename(qrSourcePath)})
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {shredNotice && (
+          <div className="banner banner-ok" role="status">
+            {shredNotice}
+          </div>
+        )}
+
+        <div className="field-group">
+          <label htmlFor="entry-totp-uri" className="field-label">
+            URI TOTP (otpauth://...) o segreto Base32 manuale
+          </label>
+          <div className="input-row">
+            <input
+              id="entry-totp-uri"
+              type={showTotpUri ? 'text' : 'password'}
+              className="text-input mono-input"
+              value={form.totp_uri ?? ''}
+              onChange={(e) =>
+                onChange({ ...form, totp_uri: e.target.value.trim() ? e.target.value : null })
+              }
+              placeholder="otpauth://totp/Servizio:utente?secret=... oppure JBSWY3DPEHPK3PXP"
+              autoComplete="off"
+              spellCheck={false}
+              disabled={busy || qrBusy}
+            />
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={() => setShowTotpUri((v) => !v)}
+              disabled={busy}
+            >
+              {showTotpUri ? 'Nascondi' : 'Mostra'}
+            </button>
+          </div>
+        </div>
+
+        <div className="field-group">
+          <label htmlFor="entry-recovery-codes" className="field-label">
+            Codici di recupero 2FA da aggiungere (opzionale, uno per riga)
+          </label>
+          <textarea
+            id="entry-recovery-codes"
+            className="textarea-input mono-input"
+            rows={2}
+            value={pendingRecoveryCodes}
+            onChange={(e) => onPendingRecoveryCodesChange(e.target.value)}
+            placeholder="ABCD-1234&#10;EFGH-5678"
+            autoComplete="off"
+            spellCheck={false}
+            disabled={busy}
+          />
+        </div>
       </div>
 
       <div className="field-group">
