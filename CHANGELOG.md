@@ -6,6 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [1.2.1] — 2026-12-21
+
+### Added
+- **DPAPI-Protected Opt-In Keyfile Path Memory (`ADR-004`):**
+  - Added opt-in *"Ricorda percorso Keyfile (protetto)"* (default OFF) during vault unlock and creation, encrypting only the local keyfile path via Windows DPAPI (`AQPass:KeyfilePath:<vault_id>`, isolated from MFA secrets).
+  - Locked `UnlockScreen` displays only a Zero-Secret badge (`Keyfile memorizzato (protetto)`) with **Cambia** and **Dimentica** actions — zero keyfile paths in DOM or `localStorage`.
+  - Added **Percorso Keyfile** management tab in `SecurityMfaModal` (available strictly while the vault is unlocked) to inspect on-demand (`get_remembered_keyfile_path`), update (`set_remembered_keyfile_path`), or forget the stored path.
+- **On-Demand Entry 2FA QR Code Transfer (`VaultDashboard`):**
+  - Added **Mostra QR Code** / **Nascondi QR Code** toggle (default hidden) in the *"Autenticazione 2FA / MFA & Codici di recupero"* panel for entries with TOTP configured, rendering a 100% offline `<QrCodeSvg>` from `totp_qr_matrix` and automatically clearing it on entry/tab switch, save, lock, or auto-hide.
+
+### Fixed
+- **`V120-BAS-01` (Version Reference Alignment):** Updated remaining `v1.1.0` / `1.1.x` references to `v1.2.1` / `1.2.x` across `README.md`, `CONTRIBUTING.md`, `SECURITY.md`, `scripts/build-release.ps1`, and `src/App.test.tsx`.
+- **`V120-BAS-02` (`EntryEditorForm` QR Decode Resilience):** Moved `await file.arrayBuffer()` inside `try { ... } finally { ... setQrBusy(false); }` in `decodeQrFromFile` so failed file reads never leave the QR decode state stuck busy while preserving buffer zeroization.
+
+---
+
 ## [1.2.0] — 2026-12-21
 
 ### Fixed

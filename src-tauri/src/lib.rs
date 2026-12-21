@@ -104,6 +104,9 @@ pub fn run() {
             commands::change_master_password,
             commands::recover_vault_with_erk,
             commands::generate_keyfile_to_path,
+            commands::forget_remembered_keyfile_path,
+            commands::get_remembered_keyfile_path,
+            commands::set_remembered_keyfile_path,
             // Entries, Folders, Recovery Codes & Chrome Namespace
             commands::list_folders,
             commands::create_folder,
@@ -161,15 +164,18 @@ mod integration_tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use aq_crypto::{EmergencyRecoveryKey, FactorPolicyFlags, KdfParams, UnlockFactors};
-    use aq_mfa::{totp_code, InMemoryMfaStore, MfaSecretStore};
+    use aq_mfa::{totp_code, InMemoryMfaStore, KeyfilePathStore, MfaSecretStore};
     use aq_platform::{InMemoryClipboardBackend, LockReason};
     use aq_vault::VaultSession;
     use uuid::Uuid;
 
     use crate::commands::{
         change_master_password_core, confirm_mfa_enrollment_core, create_vault_core,
-        disable_vault_mfa_core, inspect_vault_policy_core, recover_vault_with_erk_core,
-        reveal_entry_secret_core, save_entry_core, unlock_vault_core,
+        create_vault_with_options_core, disable_vault_mfa_core,
+        forget_remembered_keyfile_path_core, get_remembered_keyfile_path_core,
+        inspect_vault_policy_core, inspect_vault_policy_with_store, recover_vault_with_erk_core,
+        reveal_entry_secret_core, save_entry_core, set_remembered_keyfile_path_core,
+        unlock_vault_core, unlock_vault_with_keyfile_options_core,
     };
     use crate::dto::{CustomFieldDto, SaveEntryInput};
     use crate::state::{lock_core_or_poison_lock, CoreState};
@@ -284,6 +290,7 @@ mod integration_tests {
             &store,
             code,
             "CorrectMaster!2026".to_owned(),
+            None,
             None,
         )
         .unwrap();
@@ -453,6 +460,7 @@ mod integration_tests {
             code,
             "PortableMaster!2026".to_owned(),
             None,
+            None,
         )
         .unwrap();
         let erk = confirmed.emergency_recovery_key.clone();
@@ -602,16 +610,23 @@ mod integration_tests {
         )
         .unwrap();
 
-        // View mode (`include_sensitive_edit = false`): totp_uri is None, protected custom field omitted
+        // View mode (`include_sensitive_edit = false`): totp_uri & totp_qr_matrix are None, protected custom field omitted
         let view = reveal_entry_secret_core(&mut core, &saved.id.to_string(), false).unwrap();
         assert!(view.totp_uri.is_none());
+        assert!(view.totp_qr_matrix.is_none());
         assert!(view.current_totp_code.is_some());
         assert_eq!(view.custom_fields.len(), 1);
         assert_eq!(view.custom_fields[0].key, "Branch");
 
-        // Edit mode (`include_sensitive_edit = true`): totp_uri and protected custom field exposed
+        // Edit mode (`include_sensitive_edit = true`): totp_uri, totp_qr_matrix and protected custom field exposed
         let edit = reveal_entry_secret_core(&mut core, &saved.id.to_string(), true).unwrap();
         assert!(edit.totp_uri.is_some());
+        let qr = edit
+            .totp_qr_matrix
+            .as_ref()
+            .expect("totp_qr_matrix deve essere popolata quando include_sensitive_edit=true");
+        let side = qr.size as usize;
+        assert!(side > 0 && qr.modules.len() == side * side);
         assert_eq!(edit.custom_fields.len(), 2);
         assert!(edit.custom_fields.iter().any(|c| c.key == "PIN" && c.value == "987654"));
 
@@ -657,6 +672,7 @@ mod integration_tests {
             code.clone(),
             "WrongMaster!9999".to_owned(),
             Some(kf.clone()),
+            None,
         )
         .is_err());
 
@@ -667,6 +683,7 @@ mod integration_tests {
             code,
             "MasterPass!2026".to_owned(),
             Some(kf.clone()),
+            None,
         )
         .unwrap();
         assert!(confirmed.status.has_totp_policy);
@@ -767,6 +784,7 @@ mod integration_tests {
             &store,
             code,
             "RollbackPass!2026".to_owned(),
+            None,
             None,
         );
         assert!(res.is_err());
@@ -1111,6 +1129,304 @@ mod integration_tests {
         )
         .unwrap();
         assert!(shred_local_file_core(&mut core, &qr_str2).is_err());
+    }
+
+    #[test]
+    fn adr004_remembered_keyfile_unlock_missing_file_auth_gates_and_remove_cleanup() {
+        let tmp = TempTestDir::new("adr004-keyfile");
+        let vault_path = tmp.path().join("kf_vault.aqp");
+        let vault_str = vault_path.to_string_lossy().into_owned();
+        let kf_path = tmp.path().join("usb_secret.keyx");
+        let kf_str = kf_path.to_string_lossy().into_owned();
+        let kf_bytes = b"AQ-PASS-V121-KEYFILE-ENTROPY-32B!".to_vec();
+        fs::write(&kf_path, &kf_bytes).unwrap();
+
+        let store = InMemoryMfaStore::new();
+        let mut core = CoreState::new(InMemoryClipboardBackend::new());
+
+        // 1. Create vault with keyfile_path without remembering first
+        create_vault_with_options_core(
+            &mut core,
+            &store,
+            &vault_str,
+            "Adr004MasterPass!2026".to_owned(),
+            None,
+            false,
+            KdfParams::for_testing(),
+            Some(&kf_str),
+            Some(false),
+        )
+        .unwrap();
+        core.lock_now(LockReason::Manual);
+
+        let policy_before = inspect_vault_policy_with_store(&vault_str, Some(&store)).unwrap();
+        assert!(policy_before.requires_keyfile);
+        assert!(!policy_before.has_remembered_keyfile);
+
+        // 2. Unlock with remember_keyfile_path=true on WRONG password -> MUST NOT save path
+        assert!(unlock_vault_with_keyfile_options_core(
+            &mut core,
+            &store,
+            &vault_str,
+            "WrongMasterPassword!".to_owned(),
+            None,
+            None,
+            None,
+            Some(&kf_str),
+            Some(false),
+            Some(true),
+        )
+        .is_err());
+        let policy_after_fail = inspect_vault_policy_with_store(&vault_str, Some(&store)).unwrap();
+        assert!(!policy_after_fail.has_remembered_keyfile);
+
+        // 3. Unlock with remember_keyfile_path=true on VALID credentials -> saves path
+        let unlocked = unlock_vault_with_keyfile_options_core(
+            &mut core,
+            &store,
+            &vault_str,
+            "Adr004MasterPass!2026".to_owned(),
+            None,
+            None,
+            None,
+            Some(&kf_str),
+            Some(false),
+            Some(true),
+        )
+        .unwrap();
+        assert!(unlocked.unlocked);
+
+        let policy_after_ok = inspect_vault_policy_with_store(&vault_str, Some(&store)).unwrap();
+        assert!(policy_after_ok.has_remembered_keyfile);
+
+        // 4. get/set_remembered_keyfile_path while unlocked -> PASS
+        assert_eq!(
+            get_remembered_keyfile_path_core(&core, &store).unwrap(),
+            Some(kf_str.clone())
+        );
+
+        let kf_path2 = tmp.path().join("usb_alt.key");
+        let kf_str2 = kf_path2.to_string_lossy().into_owned();
+        fs::write(&kf_path2, b"different-keyfile").unwrap();
+        set_remembered_keyfile_path_core(&core, &store, Some(&kf_str2)).unwrap();
+        assert_eq!(
+            get_remembered_keyfile_path_core(&core, &store).unwrap(),
+            Some(kf_str2.clone())
+        );
+        // Restore original valid keyfile path
+        set_remembered_keyfile_path_core(&core, &store, Some(&kf_str)).unwrap();
+
+        // 5. Lock vault: get/set MUST fail with "Vault bloccato"
+        core.lock_now(LockReason::Manual);
+        assert!(get_remembered_keyfile_path_core(&core, &store).is_err());
+        assert!(set_remembered_keyfile_path_core(&core, &store, Some(&kf_str)).is_err());
+
+        // 6. Unlock using use_remembered_keyfile=true -> PASS
+        let re_unlocked = unlock_vault_with_keyfile_options_core(
+            &mut core,
+            &store,
+            &vault_str,
+            "Adr004MasterPass!2026".to_owned(),
+            None,
+            None,
+            None,
+            None,
+            Some(true),
+            None,
+        )
+        .unwrap();
+        assert!(re_unlocked.unlocked);
+        core.lock_now(LockReason::Manual);
+
+        // 7. Simulate unplugged USB / moved keyfile -> clear error inviting reconnect or "Dimentica"
+        fs::remove_file(&kf_path).unwrap();
+        let err_missing = unlock_vault_with_keyfile_options_core(
+            &mut core,
+            &store,
+            &vault_str,
+            "Adr004MasterPass!2026".to_owned(),
+            None,
+            None,
+            None,
+            None,
+            Some(true),
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            err_missing.contains("Dimentica"),
+            "unexpected error: {err_missing}"
+        );
+        assert!(
+            !err_missing.contains("usb_secret.keyx"),
+            "error must never leak remembered keyfile path when locked"
+        );
+
+        // 8. forget_remembered_keyfile_path while locked (with vault_path) -> removes DPAPI record
+        forget_remembered_keyfile_path_core(&core, &store, Some(&vault_str)).unwrap();
+        let policy_forgotten = inspect_vault_policy_with_store(&vault_str, Some(&store)).unwrap();
+        assert!(!policy_forgotten.has_remembered_keyfile);
+
+        // 9. Restore file, unlock + remember again, then remove_keyfile via change_master_password
+        fs::write(&kf_path, &kf_bytes).unwrap();
+        unlock_vault_with_keyfile_options_core(
+            &mut core,
+            &store,
+            &vault_str,
+            "Adr004MasterPass!2026".to_owned(),
+            None,
+            None,
+            None,
+            Some(&kf_str),
+            Some(false),
+            Some(true),
+        )
+        .unwrap();
+        assert_eq!(
+            get_remembered_keyfile_path_core(&core, &store).unwrap(),
+            Some(kf_str.clone())
+        );
+
+        let vault_id_bytes = core.session.as_ref().unwrap().header().unwrap().vault_id;
+        assert!(store.has_keyfile_path(&vault_id_bytes).unwrap());
+
+        change_master_password_core(
+            &mut core,
+            &store,
+            "Adr004MasterPass!2026".to_owned(),
+            Some(kf_bytes),
+            None,
+            "Adr004NewMaster!2026".to_owned(),
+            None,
+            Some(true),
+            Some(KdfParams::for_testing()),
+        )
+        .unwrap();
+
+        // Removing keyfile policy MUST automatically clean up remembered keyfile path
+        assert!(!store.has_keyfile_path(&vault_id_bytes).unwrap());
+        assert_eq!(
+            get_remembered_keyfile_path_core(&core, &store).unwrap(),
+            None
+        );
+
+        // 10. V121-MED-02: after removing keyfile policy, storing a remembered keyfile path MUST fail,
+        // while None (cleanup) and forget_remembered_keyfile_path_core MUST still succeed.
+        assert!(set_remembered_keyfile_path_core(&core, &store, Some(&kf_str)).is_err());
+        set_remembered_keyfile_path_core(&core, &store, None).unwrap();
+        forget_remembered_keyfile_path_core(&core, &store, None).unwrap();
+        assert!(!store.has_keyfile_path(&vault_id_bytes).unwrap());
+    }
+
+    #[test]
+    fn v121_confirm_mfa_with_keyfile_path_and_replace_keyfile_clears_dpapi_and_policy_gate() {
+        let tmp = TempTestDir::new("v121-remediation");
+        let vault_path = tmp.path().join("v121.aqp");
+        let vault_str = vault_path.to_string_lossy().into_owned();
+        let kf1_path = tmp.path().join("kf1.keyx");
+        let kf1_str = kf1_path.to_string_lossy().into_owned();
+        let kf1_bytes = b"V121-KEYFILE-ONE-32-BYTES-SECRET!".to_vec();
+        fs::write(&kf1_path, &kf1_bytes).unwrap();
+        let kf2_bytes = b"V121-KEYFILE-TWO-32-BYTES-SECRET!".to_vec();
+
+        let mut core = CoreState::new(InMemoryClipboardBackend::new());
+        let store = InMemoryMfaStore::new();
+
+        // 1. V121-ALT-01: create_vault with keyfile_path + enable_totp_mfa=true,
+        // then confirm_mfa_enrollment_core using current_keyfile_path (bytes = None).
+        let created = create_vault_with_options_core(
+            &mut core,
+            &store,
+            &vault_str,
+            "V121MasterPass!2026".to_owned(),
+            None,
+            true,
+            KdfParams::for_testing(),
+            Some(&kf1_str),
+            Some(true),
+        )
+        .unwrap();
+        assert!(created.mfa_enrollment_pending);
+        assert!(created.status.has_keyfile_policy);
+        let vault_id = core.session.as_ref().unwrap().header().unwrap().vault_id;
+        assert!(store.has_keyfile_path(&vault_id).unwrap());
+
+        let totp_cfg = core
+            .pending_mfa_enrollment
+            .as_ref()
+            .unwrap()
+            .record
+            .totp_config
+            .clone();
+        let code = totp_code(&totp_cfg, now_unix_test()).unwrap();
+
+        let confirmed = confirm_mfa_enrollment_core(
+            &mut core,
+            &store,
+            code,
+            "V121MasterPass!2026".to_owned(),
+            None,
+            Some(&kf1_str),
+        )
+        .unwrap();
+        assert!(confirmed.status.has_totp_policy);
+        assert!(confirmed.status.has_keyfile_policy);
+
+        // 2. V121-MED-01: replacing keyfile in change_master_password_core MUST delete old DPAPI keyfile path
+        assert!(store.has_keyfile_path(&vault_id).unwrap());
+        let vault2_path = tmp.path().join("v121_replace.aqp");
+        let vault2_str = vault2_path.to_string_lossy().into_owned();
+        let mut core2 = CoreState::new(InMemoryClipboardBackend::new());
+        create_vault_with_options_core(
+            &mut core2,
+            &store,
+            &vault2_str,
+            "V121ReplacePass!2026".to_owned(),
+            None,
+            false,
+            KdfParams::for_testing(),
+            Some(&kf1_str),
+            Some(true),
+        )
+        .unwrap();
+        let vault2_id = core2.session.as_ref().unwrap().header().unwrap().vault_id;
+        assert!(store.has_keyfile_path(&vault2_id).unwrap());
+
+        change_master_password_core(
+            &mut core2,
+            &store,
+            "V121ReplacePass!2026".to_owned(),
+            Some(kf1_bytes),
+            None,
+            "V121ReplaceNew!2026".to_owned(),
+            Some(kf2_bytes),
+            Some(false),
+            Some(KdfParams::for_testing()),
+        )
+        .unwrap();
+        assert!(
+            !store.has_keyfile_path(&vault2_id).unwrap(),
+            "Replacing keyfile in change_master_password MUST clear old remembered DPAPI path"
+        );
+
+        // 3. V121-MED-02: password-only vault rejects set_remembered_keyfile_path(Some(...)) and allows None
+        let vault3_path = tmp.path().join("v121_pwonly.aqp");
+        let vault3_str = vault3_path.to_string_lossy().into_owned();
+        let mut core3 = CoreState::new(InMemoryClipboardBackend::new());
+        create_vault_with_options_core(
+            &mut core3,
+            &store,
+            &vault3_str,
+            "V121PwOnlyPass!2026".to_owned(),
+            None,
+            false,
+            KdfParams::for_testing(),
+            None,
+            Some(false),
+        )
+        .unwrap();
+        assert!(set_remembered_keyfile_path_core(&core3, &store, Some(&kf1_str)).is_err());
+        assert!(set_remembered_keyfile_path_core(&core3, &store, None).is_ok());
     }
 }
 

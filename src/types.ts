@@ -21,6 +21,7 @@ export interface VaultPolicySummary {
   memory_kib: number;
   iterations: number;
   parallelism: number;
+  has_remembered_keyfile: boolean;
 }
 
 export interface VaultStatus {
@@ -117,6 +118,7 @@ export interface RevealedEntrySecret {
   custom_fields: CustomFieldDto[];
   password_history_count: number;
   mfa_recovery_codes: AccountRecoveryCodeDto[];
+  totp_qr_matrix?: QrMatrixDto | null;
 }
 
 export interface SaveEntryInput {

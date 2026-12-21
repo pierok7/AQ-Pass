@@ -42,8 +42,8 @@ AQ-Pass is engineered as a **strictly offline, local-first password manager** (`
 
 | Version | Supported | Vault Format |
 | ------- | --------- | ------------ |
-| `1.1.x` | Yes       | `AQVault v2` (backward-compatible read of `v1`) |
-| `1.0.x` | Security fixes only (upgrade to `1.1.x` recommended) | `AQVault v1` |
+| `1.2.x` | Yes       | `AQVault v2` (backward-compatible read of `v1`) |
+| `1.0.x` | Security fixes only (upgrade to `1.2.x` recommended) | `AQVault v1` |
 
 ---
 

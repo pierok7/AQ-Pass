@@ -98,6 +98,10 @@ export const UnlockScreen: React.FC<UnlockScreenProps> = ({
 
   const keyfile = useEphemeralBytes();
   const [generatedKeyfileBanner, setGeneratedKeyfileBanner] = useState<string | null>(null);
+  // ADR-004: ephemeral in-memory keyfile path (NEVER rendered in DOM or saved in localStorage)
+  const [pickedKeyfilePath, setPickedKeyfilePath] = useState<string | null>(null);
+  const [rememberKeyfilePath, setRememberKeyfilePath] = useState<boolean>(false);
+  const [overrideRememberedKeyfile, setOverrideRememberedKeyfile] = useState<boolean>(false);
 
   const [policy, setPolicy] = useState<VaultPolicySummary | null>(null);
   const [totpCode, setTotpCode] = useState<string>('');
@@ -108,6 +112,7 @@ export const UnlockScreen: React.FC<UnlockScreenProps> = ({
 
   const [createdMfaInfo, setCreatedMfaInfo] = useState<CreateVaultResponse | null>(null);
   const [pendingCreatePassword, setPendingCreatePassword] = useState<string>('');
+  const [pendingCreateKeyfilePath, setPendingCreateKeyfilePath] = useState<string | null>(null);
   const [pendingCreateTotpCode, setPendingCreateTotpCode] = useState<string>('');
   const [confirmedCreateMfa, setConfirmedCreateMfa] =
     useState<MfaEnrollmentConfirmResponse | null>(null);
@@ -123,6 +128,9 @@ export const UnlockScreen: React.FC<UnlockScreenProps> = ({
     try {
       const summary = await api.inspectVaultPolicy(trimmed);
       setPolicy(summary);
+      setOverrideRememberedKeyfile(false);
+      setPickedKeyfilePath(null);
+      setRememberKeyfilePath(false);
       setError(null);
     } catch (err) {
       setPolicy(null);
@@ -166,6 +174,12 @@ export const UnlockScreen: React.FC<UnlockScreenProps> = ({
     setRecoveryCode('');
     setErkInput('');
     setGeneratedKeyfileBanner(null);
+    setPickedKeyfilePath(null);
+    setRememberKeyfilePath(false);
+    setOverrideRememberedKeyfile(false);
+    setPendingCreatePassword('');
+    setPendingCreateKeyfilePath(null);
+    setPendingCreateTotpCode('');
     keyfile.clear();
     if (next === 'create') {
       setPolicy(null);
@@ -204,6 +218,8 @@ export const UnlockScreen: React.FC<UnlockScreenProps> = ({
       generatedKeyfileArr = generated.keyfile_bytes;
       rawBytes = new Uint8Array(generated.keyfile_bytes);
       keyfile.setBytes(rawBytes);
+      setPickedKeyfilePath(targetPath);
+      setRememberKeyfilePath(false);
       // NEVER render or store the keyfile path anywhere in UI!
       setGeneratedKeyfileBanner('Keyfile 256-bit generato e caricato in memoria — pronto');
     } catch (err) {
@@ -211,6 +227,38 @@ export const UnlockScreen: React.FC<UnlockScreenProps> = ({
     } finally {
       rawBytes?.fill(0);
       generatedKeyfileArr?.fill(0);
+      setBusy(false);
+    }
+  };
+
+  const handlePickKeyfileDiskPath = async () => {
+    setError(null);
+    try {
+      const picked = await api.pickKeyfileOpenPath();
+      if (!picked) return;
+      keyfile.clear();
+      setGeneratedKeyfileBanner(null);
+      setPickedKeyfilePath(picked);
+      setRememberKeyfilePath(false);
+    } catch (err) {
+      setError(`Impossibile selezionare il Keyfile da disco: ${String(err)}`);
+    }
+  };
+
+  const handleForgetRememberedKeyfile = async () => {
+    setError(null);
+    const trimmedVaultPath = vaultPath.trim();
+    if (!trimmedVaultPath) return;
+    setBusy(true);
+    try {
+      await api.forgetRememberedKeyfilePath(trimmedVaultPath);
+      setPolicy((prev) => (prev ? { ...prev, has_remembered_keyfile: false } : prev));
+      setOverrideRememberedKeyfile(false);
+      setPickedKeyfilePath(null);
+      setRememberKeyfilePath(false);
+    } catch (err) {
+      setError(String(err));
+    } finally {
       setBusy(false);
     }
   };
@@ -253,8 +301,10 @@ export const UnlockScreen: React.FC<UnlockScreenProps> = ({
         const res = await api.createVault({
           vaultPath: vaultPath.trim(),
           masterPassword,
-          keyfileBytes: kfArray,
+          keyfileBytes: pickedKeyfilePath ? null : kfArray,
           enableTotpMfa,
+          keyfilePath: pickedKeyfilePath,
+          rememberKeyfilePath: pickedKeyfilePath ? rememberKeyfilePath : false,
         });
         if (rememberVaultPath) {
           persistRememberedVaultPath(vaultPath);
@@ -262,17 +312,22 @@ export const UnlockScreen: React.FC<UnlockScreenProps> = ({
           forgetRememberedVaultPath();
         }
         const createdPw = masterPassword;
+        const createdKfPath = pickedKeyfilePath;
         setMasterPassword('');
         setConfirmPassword('');
         setGeneratedKeyfileBanner(null);
+        setPickedKeyfilePath(null);
+        setRememberKeyfilePath(false);
 
         if (res.mfa_enrollment_pending) {
-          // Keep ephemeral master password & keyfile in RAM until 1st TOTP confirmation completes
+          // Keep ephemeral master password & keyfile (bytes or path) in RAM until 1st TOTP confirmation completes
           setPendingCreatePassword(createdPw);
+          setPendingCreateKeyfilePath(createdKfPath);
           setPendingCreateTotpCode('');
           setConfirmedCreateMfa(null);
           setCreatedMfaInfo(res);
         } else {
+          setPendingCreateKeyfilePath(null);
           keyfile.clear();
           if (res.otpauth_uri || res.recovery_codes || res.emergency_recovery_key) {
             setCreatedMfaInfo(res);
@@ -297,12 +352,19 @@ export const UnlockScreen: React.FC<UnlockScreenProps> = ({
         keyfile.clear();
         onUnlocked(status);
       } else {
+        const usingRememberedKeyfile = Boolean(
+          policy?.has_remembered_keyfile && !overrideRememberedKeyfile,
+        );
         const status = await api.unlockVault({
           vaultPath: vaultPath.trim(),
           masterPassword,
-          keyfileBytes: kfArray,
+          keyfileBytes: usingRememberedKeyfile || pickedKeyfilePath ? null : kfArray,
           totpCode: !useRecoveryCode && totpCode.trim() ? totpCode.trim() : null,
           recoveryCode: useRecoveryCode && recoveryCode.trim() ? recoveryCode.trim() : null,
+          keyfilePath: usingRememberedKeyfile ? null : pickedKeyfilePath,
+          useRememberedKeyfile: usingRememberedKeyfile,
+          rememberKeyfilePath:
+            !usingRememberedKeyfile && pickedKeyfilePath ? rememberKeyfilePath : false,
         });
         if (rememberVaultPath) {
           persistRememberedVaultPath(vaultPath);
@@ -312,6 +374,9 @@ export const UnlockScreen: React.FC<UnlockScreenProps> = ({
         setMasterPassword('');
         setTotpCode('');
         setRecoveryCode('');
+        setPickedKeyfilePath(null);
+        setRememberKeyfilePath(false);
+        setOverrideRememberedKeyfile(false);
         keyfile.clear();
         onUnlocked(status);
       }
@@ -331,23 +396,35 @@ export const UnlockScreen: React.FC<UnlockScreenProps> = ({
       return;
     }
     if (!pendingCreatePassword) {
+      setPendingCreateKeyfilePath(null);
       setError('Credenziali di sessione mancanti; riavvia la procedura MFA dalle impostazioni.');
       return;
     }
-    const kfArray = keyfile.toArrayForIpc();
+    const kfArray = pendingCreateKeyfilePath ? null : keyfile.toArrayForIpc();
     setBusy(true);
     try {
       const confirmed = await api.confirmMfaEnrollment({
         totpCodeInput: pendingCreateTotpCode.trim(),
         currentMasterPassword: pendingCreatePassword,
         currentKeyfileBytes: kfArray,
+        currentKeyfilePath: pendingCreateKeyfilePath,
       });
       setPendingCreatePassword('');
+      setPendingCreateKeyfilePath(null);
       setPendingCreateTotpCode('');
       keyfile.clear();
       setConfirmedCreateMfa(confirmed);
     } catch (err) {
-      setError(String(err));
+      const msg = String(err);
+      if (
+        /scaduta|nessuna attivazione|vault bloccato|altro vault/i.test(msg)
+      ) {
+        setPendingCreatePassword('');
+        setPendingCreateKeyfilePath(null);
+        setPendingCreateTotpCode('');
+        keyfile.clear();
+      }
+      setError(msg);
     } finally {
       kfArray?.fill(0);
       setBusy(false);
@@ -491,6 +568,7 @@ export const UnlockScreen: React.FC<UnlockScreenProps> = ({
                     onClick={() => {
                       const st = createdMfaInfo.status;
                       setPendingCreatePassword('');
+                      setPendingCreateKeyfilePath(null);
                       setPendingCreateTotpCode('');
                       keyfile.clear();
                       setCreatedMfaInfo(null);
@@ -728,25 +806,87 @@ export const UnlockScreen: React.FC<UnlockScreenProps> = ({
                 )}
 
                 <div className="stack-sm">
-                  <KeyfileDropZone
-                    hasKeyfile={keyfile.hasBytes}
-                    byteLength={keyfile.byteLength}
-                    generatedStatusText={generatedKeyfileBanner}
-                    onLoadBytes={(bytes) => {
-                      setGeneratedKeyfileBanner(null);
-                      keyfile.setBytes(bytes);
-                    }}
-                    onClear={() => {
-                      setGeneratedKeyfileBanner(null);
-                      keyfile.clear();
-                    }}
-                    disabled={busy}
-                    label={
-                      policy?.requires_keyfile
-                        ? 'Keyfile obbligatorio per questo vault (solo RAM)'
-                        : 'Keyfile opzionale (secondo fattore crittografico, solo RAM)'
-                    }
-                  />
+                  {mode === 'open' &&
+                  policy?.has_remembered_keyfile &&
+                  !overrideRememberedKeyfile ? (
+                    <div className="field-group">
+                      <span className="field-label">
+                        {policy.requires_keyfile
+                          ? 'Keyfile obbligatorio per questo vault'
+                          : 'Keyfile memorizzato (DPAPI Windows)'}
+                      </span>
+                      <div className="dropzone dropzone-loaded">
+                        <div className="dropzone-loaded-row">
+                          <span className="status-pill status-pill-ok">
+                            Keyfile memorizzato (protetto)
+                          </span>
+                          <div className="actions-row">
+                            <button
+                              type="button"
+                              className="btn btn-secondary btn-sm"
+                              onClick={() => setOverrideRememberedKeyfile(true)}
+                              disabled={busy}
+                            >
+                              Cambia
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-ghost btn-sm"
+                              onClick={() => void handleForgetRememberedKeyfile()}
+                              disabled={busy}
+                            >
+                              Dimentica
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  ) : (
+                    <>
+                      <KeyfileDropZone
+                        hasKeyfile={keyfile.hasBytes}
+                        byteLength={keyfile.byteLength}
+                        hasPickedPath={Boolean(pickedKeyfilePath)}
+                        generatedStatusText={generatedKeyfileBanner}
+                        onLoadBytes={(bytes) => {
+                          setGeneratedKeyfileBanner(null);
+                          setPickedKeyfilePath(null);
+                          setRememberKeyfilePath(false);
+                          keyfile.setBytes(bytes);
+                        }}
+                        onPickDiskPath={
+                          mode === 'open' || mode === 'create'
+                            ? () => void handlePickKeyfileDiskPath()
+                            : undefined
+                        }
+                        onClear={() => {
+                          setGeneratedKeyfileBanner(null);
+                          setPickedKeyfilePath(null);
+                          setRememberKeyfilePath(false);
+                          keyfile.clear();
+                        }}
+                        disabled={busy}
+                        label={
+                          policy?.requires_keyfile
+                            ? 'Keyfile obbligatorio per questo vault (solo RAM)'
+                            : 'Keyfile opzionale (secondo fattore crittografico, solo RAM)'
+                        }
+                      />
+
+                      {(mode === 'open' || mode === 'create') && pickedKeyfilePath && (
+                        <label className="checkbox-row">
+                          <input
+                            id="remember-keyfile-path"
+                            type="checkbox"
+                            checked={rememberKeyfilePath}
+                            onChange={(e) => setRememberKeyfilePath(e.target.checked)}
+                            disabled={busy}
+                          />
+                          <span>Ricorda percorso Keyfile (protetto)</span>
+                        </label>
+                      )}
+                    </>
+                  )}
 
                   {mode === 'create' && (
                     <div className="actions-row">

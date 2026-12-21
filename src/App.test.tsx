@@ -84,7 +84,7 @@ const SAMPLE_ENTRIES: EntryMetadata[] = [
   },
 ];
 
-describe('AQ-Pass v1.1.0 Desktop UI (KeePass 2027 + CSP Strict)', () => {
+describe('AQ-Pass v1.2.1 Desktop UI (KeePass 2027 + CSP Strict)', () => {
   const fetchSpy = vi.fn();
 
   beforeEach(() => {
@@ -859,5 +859,388 @@ describe('AQ-Pass v1.1.0 Desktop UI (KeePass 2027 + CSP Strict)', () => {
     expect(openDialogMock).toHaveBeenCalledTimes(1);
     expect(await screen.findByText(/File CSV distrutto con successo/i)).toBeInTheDocument();
     confirmSpy.mockRestore();
+  });
+
+  it('9. ADR-004 UnlockScreen: has_remembered_keyfile=true mostra badge protetto (zero path in DOM/localStorage), sblocco DPAPI e Dimentica', async () => {
+    const secretKeyfilePath = 'E:\\USB-Sicura\\mio-segreto-keyfile.keyx';
+    openDialogMock.mockResolvedValueOnce('C:\\Vaults\\dpapi.aqp');
+    openDialogMock.mockResolvedValueOnce(secretKeyfilePath);
+
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'get_vault_status') return makeStatus({ unlocked: false });
+      if (cmd === 'inspect_vault_policy') {
+        return {
+          vault_id: 'v-dpapi-1',
+          format_version: 2,
+          requires_keyfile: true,
+          requires_totp: false,
+          requires_fido2: false,
+          has_erk_recovery: false,
+          memory_kib: 65536,
+          iterations: 3,
+          parallelism: 2,
+          has_remembered_keyfile: true,
+        };
+      }
+      if (cmd === 'unlock_vault') {
+        return makeStatus({
+          unlocked: true,
+          vault_id: 'v-dpapi-1',
+          vault_path: 'C:\\Vaults\\dpapi.aqp',
+          has_keyfile_policy: true,
+          entry_count: SAMPLE_ENTRIES.length,
+          folder_count: SAMPLE_FOLDERS.length,
+        });
+      }
+      if (cmd === 'forget_remembered_keyfile_path') return undefined;
+      if (cmd === 'list_folders') return SAMPLE_FOLDERS;
+      if (cmd === 'list_entries_metadata') return SAMPLE_ENTRIES;
+      if (cmd === 'get_live_totp_codes') return [];
+      if (cmd === 'check_autolock') {
+        return { locked: false, reason: null, clipboard_cleared: false, clipboard_clear_failed: false };
+      }
+      return null;
+    });
+
+    const { unmount } = render(<App />);
+
+    // Pick vault with remembered keyfile
+    fireEvent.click(await screen.findByRole('button', { name: 'Sfoglia...' }));
+    expect(await screen.findByText('Keyfile memorizzato (protetto)')).toBeInTheDocument();
+
+    // Zero-Secret: NO keyfile path in DOM or localStorage
+    expect(document.body.textContent ?? '').not.toContain(secretKeyfilePath);
+    expect(JSON.stringify(localStorage)).not.toContain('keyx');
+
+    // Submit unlock -> uses remembered keyfile via DPAPI
+    fireEvent.change(screen.getByLabelText(/Master Password/i), {
+      target: { value: 'CorrectHorseBattery99!' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Sblocca Vault' }));
+
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith(
+        'unlock_vault',
+        expect.objectContaining({
+          vaultPath: 'C:\\Vaults\\dpapi.aqp',
+          keyfileBytes: null,
+          keyfilePath: null,
+          useRememberedKeyfile: true,
+          rememberKeyfilePath: false,
+        }),
+      );
+    });
+
+    unmount();
+
+    // Second render: test "Dimentica" + opt-in "Ricorda percorso Keyfile (protetto)" default OFF
+    openDialogMock.mockReset();
+    openDialogMock.mockResolvedValueOnce('C:\\Vaults\\dpapi.aqp');
+    openDialogMock.mockResolvedValueOnce(secretKeyfilePath);
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Sfoglia...' }));
+    expect(await screen.findByText('Keyfile memorizzato (protetto)')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Dimentica' }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('forget_remembered_keyfile_path', {
+        vaultPath: 'C:\\Vaults\\dpapi.aqp',
+      });
+    });
+
+    // Back to manual picker; pick keyfile from disk via native dialog
+    fireEvent.click(await screen.findByRole('button', { name: 'Seleziona da disco...' }));
+    const rememberKfCheckbox = (await screen.findByLabelText(
+      /Ricorda percorso Keyfile \(protetto\)/i,
+    )) as HTMLInputElement;
+    expect(rememberKfCheckbox.checked).toBe(false);
+    // Path still NEVER rendered in DOM or stored in localStorage
+    expect(document.body.textContent ?? '').not.toContain(secretKeyfilePath);
+    expect(JSON.stringify(localStorage)).not.toContain('keyx');
+  });
+
+  it('10. ADR-004 SecurityMfaModal (vault sbloccato): visualizza, aggiorna e dimentica percorso Keyfile DPAPI', async () => {
+    const initialPath = 'D:\\Chiavi\\vault-a.keyx';
+    const updatedPath = 'E:\\USB\\vault-b.keyx';
+    openDialogMock.mockResolvedValueOnce(updatedPath);
+
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'get_vault_status') {
+        return makeStatus({
+          unlocked: true,
+          vault_id: 'v-1',
+          vault_path: 'C:\\Vaults\\main.aqp',
+          has_keyfile_policy: true,
+          entry_count: SAMPLE_ENTRIES.length,
+          folder_count: SAMPLE_FOLDERS.length,
+        });
+      }
+      if (cmd === 'list_folders') return SAMPLE_FOLDERS;
+      if (cmd === 'list_entries_metadata') return SAMPLE_ENTRIES;
+      if (cmd === 'get_live_totp_codes') return [];
+      if (cmd === 'get_remembered_keyfile_path') return initialPath;
+      if (cmd === 'set_remembered_keyfile_path') return undefined;
+      if (cmd === 'check_autolock') {
+        return { locked: false, reason: null, clipboard_cleared: false, clipboard_clear_failed: false };
+      }
+      return null;
+    });
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Sicurezza & MFA' }));
+    fireEvent.click(await screen.findByRole('tab', { name: 'Percorso Keyfile' }));
+
+    // On-demand read
+    fireEvent.click(screen.getByRole('button', { name: 'Visualizza percorso memorizzato' }));
+    expect(await screen.findByText(initialPath)).toBeInTheDocument();
+    expect(invokeMock).toHaveBeenCalledWith('get_remembered_keyfile_path');
+
+    // Update path
+    fireEvent.click(screen.getByRole('button', { name: 'Aggiorna percorso Keyfile...' }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('set_remembered_keyfile_path', {
+        keyfilePath: updatedPath,
+      });
+    });
+    expect(await screen.findByText(updatedPath)).toBeInTheDocument();
+
+    // Forget path
+    fireEvent.click(screen.getByRole('button', { name: 'Dimentica percorso' }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('set_remembered_keyfile_path', {
+        keyfilePath: null,
+      });
+    });
+    expect(
+      await screen.findByText(/Nessun percorso Keyfile memorizzato per questo vault/i),
+    ).toBeInTheDocument();
+  });
+
+  it('11. V120-BAS-02 EntryEditorForm: reject di file.arrayBuffer() in decodeQrFromFile ripristina qrBusy', async () => {
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'get_vault_status') {
+        return makeStatus({
+          unlocked: true,
+          vault_id: 'v-1',
+          vault_path: 'C:\\Vaults\\main.aqp',
+          entry_count: SAMPLE_ENTRIES.length,
+          folder_count: SAMPLE_FOLDERS.length,
+        });
+      }
+      if (cmd === 'list_folders') return SAMPLE_FOLDERS;
+      if (cmd === 'list_entries_metadata') return SAMPLE_ENTRIES;
+      if (cmd === 'get_live_totp_codes') return [];
+      if (cmd === 'check_autolock') {
+        return { locked: false, reason: null, clipboard_cleared: false, clipboard_clear_failed: false };
+      }
+      return null;
+    });
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole('button', { name: '+ Nuova Voce' }));
+
+    const dropText = await screen.findByText(/Trascina un'immagine QR qui/i);
+    const dropRegion = dropText.closest('.dropzone') as HTMLElement;
+    const brokenFile = new File(['bad'], 'broken-qr.png', { type: 'image/png' });
+    Object.defineProperty(brokenFile, 'arrayBuffer', {
+      value: vi.fn().mockRejectedValue(new Error('Disk I/O read failure')),
+    });
+
+    fireEvent.drop(dropRegion, {
+      dataTransfer: { files: [brokenFile] },
+    });
+
+    expect(await screen.findByText(/Disk I\/O read failure/i)).toBeInTheDocument();
+    // qrBusy must be reset to false so the QR picker button is enabled again
+    const qrPickBtn = screen.getByRole('button', { name: 'Carica immagine QR da disco' });
+    expect(qrPickBtn).not.toBeDisabled();
+  });
+
+  it('12. VaultDashboard micro-addendum PMO: Mostra QR Code on-demand nella scheda voce 2FA (nascosto di default)', async () => {
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'get_vault_status') {
+        return makeStatus({
+          unlocked: true,
+          vault_id: 'v-1',
+          vault_path: 'C:\\Vaults\\main.aqp',
+          entry_count: SAMPLE_ENTRIES.length,
+          folder_count: SAMPLE_FOLDERS.length,
+        });
+      }
+      if (cmd === 'list_folders') return SAMPLE_FOLDERS;
+      if (cmd === 'list_entries_metadata') return SAMPLE_ENTRIES;
+      if (cmd === 'get_live_totp_codes') {
+        return [
+          {
+            entry_id: 'entry-primary-1',
+            title: 'GitHub Enterprise',
+            username: 'dev@azienda.local',
+            code: '654321',
+            remaining_secs: 20,
+            period: 30,
+          },
+        ];
+      }
+      if (cmd === 'reveal_entry_secret') {
+        return {
+          id: 'entry-primary-1',
+          password: 'SecretPassword!2027',
+          notes: '',
+          totp_uri: 'otpauth://totp/GitHub:dev@azienda.local?secret=JBSWY3DPEHPK3PXP',
+          current_totp_code: '654321',
+          totp_remaining_secs: 20,
+          custom_fields: [],
+          password_history_count: 1,
+          mfa_recovery_codes: [],
+          totp_qr_matrix: {
+            size: 3,
+            modules: [true, false, true, false, true, false, true, false, true],
+          },
+        };
+      }
+      if (cmd === 'check_autolock') {
+        return { locked: false, reason: null, clipboard_cleared: false, clipboard_clear_failed: false };
+      }
+      return null;
+    });
+
+    render(<App />);
+    fireEvent.click(await screen.findByText(/GitHub Enterprise/i));
+
+    // QR Code must be hidden by default (Zero-Secret)
+    const showQrBtn = await screen.findByRole('button', { name: 'Mostra QR Code' });
+    expect(
+      screen.queryByRole('img', { name: /QR Code 2FA per GitHub Enterprise/i }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByText(/Inquadra con un nuovo smartphone per trasferire il 2FA/i),
+    ).not.toBeInTheDocument();
+
+    // Click "Mostra QR Code" -> fetches reveal_entry_secret(entryId, true) and renders offline SVG
+    fireEvent.click(showQrBtn);
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('reveal_entry_secret', {
+        entryId: 'entry-primary-1',
+        includeSensitiveEdit: true,
+      });
+    });
+    expect(
+      await screen.findByRole('img', { name: /QR Code 2FA per GitHub Enterprise/i }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/Inquadra con un nuovo smartphone per trasferire il 2FA/i),
+    ).toBeInTheDocument();
+
+    // Click "Nascondi QR Code" -> removes QR from DOM
+    fireEvent.click(screen.getByRole('button', { name: 'Nascondi QR Code' }));
+    expect(
+      screen.queryByRole('img', { name: /QR Code 2FA per GitHub Enterprise/i }),
+    ).not.toBeInTheDocument();
+  });
+
+  it('13. V121-ALT-01 UnlockScreen: Nuovo Vault con Keyfile da disco (pickKeyfileOpenPath) + MFA TOTP passa currentKeyfilePath a confirm_mfa_enrollment', async () => {
+    const pickedKfPath = 'D:\\Chiavi\\create-mfa.keyx';
+    openDialogMock.mockResolvedValueOnce(pickedKfPath);
+
+    const createdPendingStatus = makeStatus({
+      unlocked: true,
+      vault_id: 'v-create-mfa',
+      vault_path: 'C:\\Vaults\\create-mfa.aqp',
+      has_keyfile_policy: true,
+      has_totp_policy: false,
+    });
+    const confirmedMfaStatus = makeStatus({
+      unlocked: true,
+      vault_id: 'v-create-mfa',
+      vault_path: 'C:\\Vaults\\create-mfa.aqp',
+      has_keyfile_policy: true,
+      has_totp_policy: true,
+      has_erk_recovery: true,
+      mfa_protection_level: 'dpapi_user',
+    });
+
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'get_vault_status') return makeStatus({ unlocked: false });
+      if (cmd === 'create_vault') {
+        return {
+          status: createdPendingStatus,
+          mfa_enrollment_pending: true,
+          otpauth_uri: 'otpauth://totp/AQ-Pass:Vault?secret=JBSWY3DPEHPK3PXP&issuer=AQ-Pass',
+          qr_matrix: { size: 3, modules: [true, false, true, false, true, false, true, false, true] },
+          secret_base32: 'JBSWY3DPEHPK3PXP',
+          recovery_codes: null,
+          emergency_recovery_key: null,
+          protection_level: 'dpapi_user',
+        };
+      }
+      if (cmd === 'confirm_mfa_enrollment') {
+        return {
+          status: confirmedMfaStatus,
+          recovery_codes: ['REC1-REC2-REC3'],
+          emergency_recovery_key: 'AQ-ERK-v1-CREATE-MFA-KEY',
+          protection_level: 'dpapi_user',
+        };
+      }
+      if (cmd === 'list_folders') return SAMPLE_FOLDERS;
+      if (cmd === 'list_entries_metadata') return SAMPLE_ENTRIES;
+      if (cmd === 'get_live_totp_codes') return [];
+      if (cmd === 'check_autolock') {
+        return { locked: false, reason: null, clipboard_cleared: false, clipboard_clear_failed: false };
+      }
+      return null;
+    });
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole('tab', { name: 'Nuovo Vault' }));
+
+    fireEvent.change(screen.getByLabelText(/Dove salvare il nuovo Vault/i), {
+      target: { value: 'C:\\Vaults\\create-mfa.aqp' },
+    });
+    fireEvent.change(screen.getByLabelText(/^Master Password/i), {
+      target: { value: 'CreateMfaMaster!2026' },
+    });
+    fireEvent.change(screen.getByLabelText(/Conferma Master Password/i), {
+      target: { value: 'CreateMfaMaster!2026' },
+    });
+
+    // Pick existing Keyfile from disk via native dialog
+    fireEvent.click(screen.getByRole('button', { name: /Seleziona da disco/i }));
+    await waitFor(() => {
+      expect(openDialogMock).toHaveBeenCalledTimes(1);
+    });
+
+    // Enable MFA TOTP
+    fireEvent.click(screen.getByLabelText(/Abilita MFA TOTP/i));
+
+    // Submit Create Vault
+    fireEvent.click(screen.getByRole('button', { name: /Crea e Sblocca Vault/i }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith(
+        'create_vault',
+        expect.objectContaining({
+          vaultPath: 'C:\\Vaults\\create-mfa.aqp',
+          keyfileBytes: null,
+          keyfilePath: pickedKfPath,
+          enableTotpMfa: true,
+        }),
+      );
+    });
+
+    // Step 2: confirm 1st TOTP code -> must forward currentKeyfilePath and null bytes
+    const totpInput = await screen.findByLabelText(/Codice TOTP a 6 cifre/i);
+    fireEvent.change(totpInput, { target: { value: '123456' } });
+    fireEvent.click(screen.getByRole('button', { name: /Conferma e attiva MFA/i }));
+
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('confirm_mfa_enrollment', {
+        totpCodeInput: '123456',
+        currentMasterPassword: 'CreateMfaMaster!2026',
+        currentKeyfileBytes: null,
+        currentKeyfilePath: pickedKfPath,
+      });
+    });
+
+    expect(await screen.findByText('AQ-ERK-v1-CREATE-MFA-KEY')).toBeInTheDocument();
   });
 });

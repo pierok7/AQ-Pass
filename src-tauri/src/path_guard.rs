@@ -35,6 +35,8 @@ pub enum PathPolicy {
     ImportOrShredFile,
     /// Keyfile creation destination (`.keyx`, `.key`, `.bin`, refuses overwrite if it already exists).
     KeyfileCreate,
+    /// Existing local keyfile (`.keyx`, `.key`, `.bin`, must exist and be a regular non-symlink file).
+    KeyfileExisting,
 }
 
 const RESERVED_WINDOWS_NAMES: &[&str] = &[
@@ -238,6 +240,14 @@ pub fn validate_local_path(raw: &str, policy: PathPolicy) -> Result<PathBuf, Str
                 );
             }
         }
+        PathPolicy::KeyfileExisting => {
+            check_extension_allowlist(&path, &["keyx", "key", "bin"])?;
+            let meta = fs::symlink_metadata(&path)
+                .map_err(|e| format!("File keyfile non accessibile: {e}"))?;
+            if is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
+                return Err("Il percorso del keyfile deve essere un file regolare".to_owned());
+            }
+        }
     }
 
     Ok(path)
@@ -433,5 +443,51 @@ mod tests {
 
         assert!(read_capped_file(&file, 1024).is_ok());
         assert!(read_capped_file(&file, 1023).is_err());
+    }
+
+    #[test]
+    fn adr004_keyfile_existing_policy_enforces_extensions_regular_file_and_hygiene() {
+        let tmp = TempDir::new("kf-existing");
+
+        // Accepts existing regular .key, .keyx, .bin files
+        for name in ["a.key", "b.keyx", "c.bin", "UPPER.KEYX"] {
+            let p = tmp.path().join(name);
+            fs::write(&p, b"keyfile-entropy-bytes").unwrap();
+            assert!(
+                validate_local_path(&p.to_string_lossy(), PathPolicy::KeyfileExisting).is_ok(),
+                "expected {name} to be accepted"
+            );
+        }
+
+        // Rejects non-existent file
+        let missing = tmp.path().join("missing.keyx");
+        assert!(
+            validate_local_path(&missing.to_string_lossy(), PathPolicy::KeyfileExisting).is_err()
+        );
+
+        // Rejects directory even if named with .keyx extension
+        let dir_kf = tmp.path().join("dir.keyx");
+        fs::create_dir_all(&dir_kf).unwrap();
+        assert!(
+            validate_local_path(&dir_kf.to_string_lossy(), PathPolicy::KeyfileExisting).is_err()
+        );
+
+        // Rejects disallowed extension
+        let bad_ext = tmp.path().join("not-a-key.txt");
+        fs::write(&bad_ext, b"hello").unwrap();
+        assert!(
+            validate_local_path(&bad_ext.to_string_lossy(), PathPolicy::KeyfileExisting).is_err()
+        );
+
+        // Rejects traversal, UNC, and NTFS ADS
+        assert!(validate_local_path(r"C:\tmp\..\secret.keyx", PathPolicy::KeyfileExisting).is_err());
+        assert!(
+            validate_local_path(r"\\server\share\secret.keyx", PathPolicy::KeyfileExisting)
+                .is_err()
+        );
+        assert!(
+            validate_local_path(r"C:\tmp\secret.keyx:evil.keyx", PathPolicy::KeyfileExisting)
+                .is_err()
+        );
     }
 }

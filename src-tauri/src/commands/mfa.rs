@@ -37,7 +37,7 @@ use crate::dto::{
     MfaEnrollmentConfirmResponse, VaultStatusDto,
 };
 use crate::path_guard::{
-    read_capped_file, validate_local_path, PathPolicy, MAX_QR_IMAGE_BYTES,
+    read_capped_file, validate_local_path, PathPolicy, MAX_KEYFILE_BYTES, MAX_QR_IMAGE_BYTES,
 };
 use crate::qr_decode::decode_qr_image_offline_core;
 use crate::state::{
@@ -289,9 +289,23 @@ pub fn confirm_mfa_enrollment_core<B: ClipboardBackend, S: MfaSecretStore>(
     totp_code_input: String,
     current_master_password: String,
     current_keyfile_bytes: Option<Vec<u8>>,
+    current_keyfile_path: Option<&str>,
 ) -> Result<MfaEnrollmentConfirmResponse, String> {
     let mut pw_guard = Zeroizing::new(current_master_password);
-    let mut kf_guard = consume_keyfile_bytes(current_keyfile_bytes);
+    let mut kf_guard = if current_keyfile_bytes.is_none() {
+        if let Some(raw_kf_path) = current_keyfile_path
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let validated_kf = validate_local_path(raw_kf_path, PathPolicy::KeyfileExisting)?;
+            let bytes = read_capped_file(&validated_kf, MAX_KEYFILE_BYTES)?;
+            Some(bytes)
+        } else {
+            None
+        }
+    } else {
+        consume_keyfile_bytes(current_keyfile_bytes)
+    };
     let now_unix = current_unix_secs()?;
 
     if core.is_pending_enrollment_expired() {
@@ -442,10 +456,29 @@ pub async fn confirm_mfa_enrollment(
     totp_code_input: String,
     current_master_password: String,
     current_keyfile_bytes: Option<Vec<u8>>,
+    current_keyfile_path: Option<String>,
 ) -> Result<MfaEnrollmentConfirmResponse, String> {
     let _io_guard = state.io_write_lock.lock().await;
     let mut pw_guard = Zeroizing::new(current_master_password);
-    let mut kf_guard = consume_keyfile_bytes(current_keyfile_bytes);
+    let mut kf_guard = if current_keyfile_bytes.is_none() {
+        if let Some(raw_kf_path) = current_keyfile_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let validated_kf = validate_local_path(raw_kf_path, PathPolicy::KeyfileExisting)?;
+            let bytes = tauri::async_runtime::spawn_blocking(move || {
+                read_capped_file(&validated_kf, MAX_KEYFILE_BYTES)
+            })
+            .await
+            .map_err(|e| format!("Errore lettura Keyfile in background: {e}"))??;
+            Some(bytes)
+        } else {
+            None
+        }
+    } else {
+        consume_keyfile_bytes(current_keyfile_bytes)
+    };
     let now_unix = current_unix_secs()?;
 
     let (

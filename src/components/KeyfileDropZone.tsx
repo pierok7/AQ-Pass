@@ -5,15 +5,17 @@ const MAX_KEYFILE_UI_BYTES = 10 * 1024 * 1024; // 10 MiB
 interface KeyfileDropZoneProps {
   hasKeyfile: boolean;
   byteLength: number;
+  hasPickedPath?: boolean;
   generatedStatusText?: string | null;
   onLoadBytes: (bytes: Uint8Array) => void;
+  onPickDiskPath?: () => void;
   onClear: () => void;
   disabled?: boolean;
   label?: string;
 }
 
 /**
- * Ephemeral in-RAM keyfile picker/dropzone (`MED-07`, `BAS-03`).
+ * Ephemeral in-RAM keyfile picker/dropzone (`MED-07`, `BAS-03`, `ADR-004`).
  * - Enforces 10 MiB UI cap before reading into memory.
  * - Zeroizes source `Uint8Array` via parent `useEphemeralBytes` callback.
  * - NEVER renders `file.name` or `file.path` in the DOM or persists them anywhere.
@@ -21,8 +23,10 @@ interface KeyfileDropZoneProps {
 export const KeyfileDropZone: React.FC<KeyfileDropZoneProps> = ({
   hasKeyfile,
   byteLength,
+  hasPickedPath = false,
   generatedStatusText = null,
   onLoadBytes,
+  onPickDiskPath,
   onClear,
   disabled = false,
   label = 'Keyfile opzionale (caricato solo in memoria RAM)',
@@ -72,7 +76,7 @@ export const KeyfileDropZone: React.FC<KeyfileDropZoneProps> = ({
     <div className="field-group">
       <span className="field-label">{label}</span>
       <div
-        className={`dropzone ${dragging ? 'dropzone-active' : ''} ${hasKeyfile ? 'dropzone-loaded' : ''}`}
+        className={`dropzone ${dragging ? 'dropzone-active' : ''} ${hasKeyfile || hasPickedPath ? 'dropzone-loaded' : ''}`}
         onDragOver={(e) => {
           e.preventDefault();
           if (!disabled) setDragging(true);
@@ -91,11 +95,13 @@ export const KeyfileDropZone: React.FC<KeyfileDropZoneProps> = ({
           onChange={(e) => void handleFileChange(e)}
           aria-label="Seleziona file keyfile"
         />
-        {hasKeyfile ? (
+        {hasKeyfile || hasPickedPath ? (
           <div className="dropzone-loaded-row">
             <span className="status-pill status-pill-ok">
               {generatedStatusText ??
-                `Keyfile caricato in memoria (${byteLength} byte — nessun percorso salvato)`}
+                (hasPickedPath && !hasKeyfile
+                  ? 'Keyfile selezionato da disco (percorso protetto non mostrato)'
+                  : `Keyfile caricato in memoria (${byteLength} byte — nessun percorso salvato)`)}
             </span>
             <button
               type="button"
@@ -106,7 +112,7 @@ export const KeyfileDropZone: React.FC<KeyfileDropZoneProps> = ({
               }}
               disabled={disabled}
             >
-              Rimuovi dalla RAM
+              {hasPickedPath && !hasKeyfile ? 'Rimuovi selezione' : 'Rimuovi dalla RAM'}
             </button>
           </div>
         ) : (
@@ -114,14 +120,26 @@ export const KeyfileDropZone: React.FC<KeyfileDropZoneProps> = ({
             <span className="muted-text">
               Trascina qui il Keyfile oppure selezionalo (max 10 MiB, solo RAM)
             </span>
-            <button
-              type="button"
-              className="btn btn-secondary btn-sm"
-              onClick={() => inputRef.current?.click()}
-              disabled={disabled}
-            >
-              Seleziona Keyfile
-            </button>
+            <div className="actions-row">
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => inputRef.current?.click()}
+                disabled={disabled}
+              >
+                Seleziona Keyfile
+              </button>
+              {onPickDiskPath && (
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={onPickDiskPath}
+                  disabled={disabled}
+                >
+                  Seleziona da disco...
+                </button>
+              )}
+            </div>
           </div>
         )}
       </div>

@@ -14,6 +14,9 @@ use crate::recovery::{generate_recovery_codes, RecoveryCode};
 const REDACTED: &str = "[REDACTED]";
 const CRED_TARGET_PREFIX: &str = "AQPass:MFA:";
 const DPAPI_ENTROPY_DOMAIN: &[u8] = b"AQPASS-V1-DPAPI-MFA:";
+const KEYFILE_CRED_TARGET_PREFIX: &str = "AQPass:KeyfilePath:";
+#[cfg(any(windows, test))]
+const KEYFILE_DPAPI_ENTROPY_DOMAIN: &[u8] = b"AQPASS-V1-KEYFILE-PATH-DPAPI:";
 
 /// Effective OS-level cryptographic protection backing an `MfaEnrollmentRecord` (ADR-002 `ALT-08`).
 ///
@@ -132,11 +135,29 @@ pub trait MfaSecretStore {
     fn delete_enrollment(&self, vault_id: &[u8; 16]) -> Result<(), MfaError>;
 }
 
-/// Deterministic in-memory `MfaSecretStore` for isolated unit and integration tests.
+/// Abstract OS DPAPI store for optional remembered local keyfile paths (ADR-004).
+///
+/// Security invariants:
+/// - Implementations MUST NOT create any files or folders on disk.
+/// - Target namespace `AQPass:KeyfilePath:<vault_id_hex>` and DPAPI entropy
+///   `AQPASS-V1-KEYFILE-PATH-DPAPI: || vault_id` are strictly isolated from MFA records.
+/// - `Debug`/`Display` MUST NEVER log remembered keyfile paths.
+pub trait KeyfilePathStore {
+    fn store_keyfile_path(&self, vault_id: &[u8; 16], path: &str) -> Result<(), MfaError>;
+
+    fn load_keyfile_path(&self, vault_id: &[u8; 16]) -> Result<Zeroizing<String>, MfaError>;
+
+    fn has_keyfile_path(&self, vault_id: &[u8; 16]) -> Result<bool, MfaError>;
+
+    fn delete_keyfile_path(&self, vault_id: &[u8; 16]) -> Result<(), MfaError>;
+}
+
+/// Deterministic in-memory `MfaSecretStore` + `KeyfilePathStore` for isolated unit and integration tests.
 #[cfg(any(test, feature = "test-utils"))]
 #[derive(Default)]
 pub struct InMemoryMfaStore {
     records: Mutex<HashMap<[u8; 16], MfaEnrollmentRecord>>,
+    keyfile_paths: Mutex<HashMap<[u8; 16], Zeroizing<String>>>,
 }
 
 #[cfg(any(test, feature = "test-utils"))]
@@ -150,8 +171,10 @@ impl InMemoryMfaStore {
 impl fmt::Debug for InMemoryMfaStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let count = self.records.lock().map(|m| m.len()).unwrap_or(0);
+        let kf_count = self.keyfile_paths.lock().map(|m| m.len()).unwrap_or(0);
         f.debug_struct("InMemoryMfaStore")
             .field("enrolled_vaults", &count)
+            .field("remembered_keyfile_vaults", &kf_count)
             .finish()
     }
 }
@@ -201,14 +224,72 @@ impl MfaSecretStore for InMemoryMfaStore {
     }
 }
 
+#[cfg(any(test, feature = "test-utils"))]
+impl KeyfilePathStore for InMemoryMfaStore {
+    fn store_keyfile_path(&self, vault_id: &[u8; 16], path: &str) -> Result<(), MfaError> {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return Err(MfaError::InvalidConfig("keyfile path cannot be empty"));
+        }
+        let mut guard = self
+            .keyfile_paths
+            .lock()
+            .map_err(|_| MfaError::StoreError("store lock poisoned".to_owned()))?;
+        guard.insert(*vault_id, Zeroizing::new(trimmed.to_owned()));
+        Ok(())
+    }
+
+    fn load_keyfile_path(&self, vault_id: &[u8; 16]) -> Result<Zeroizing<String>, MfaError> {
+        let guard = self
+            .keyfile_paths
+            .lock()
+            .map_err(|_| MfaError::StoreError("store lock poisoned".to_owned()))?;
+        guard
+            .get(vault_id)
+            .cloned()
+            .ok_or(MfaError::KeyfilePathNotFound)
+    }
+
+    fn has_keyfile_path(&self, vault_id: &[u8; 16]) -> Result<bool, MfaError> {
+        let guard = self
+            .keyfile_paths
+            .lock()
+            .map_err(|_| MfaError::StoreError("store lock poisoned".to_owned()))?;
+        Ok(guard.contains_key(vault_id))
+    }
+
+    fn delete_keyfile_path(&self, vault_id: &[u8; 16]) -> Result<(), MfaError> {
+        let mut guard = self
+            .keyfile_paths
+            .lock()
+            .map_err(|_| MfaError::StoreError("store lock poisoned".to_owned()))?;
+        guard.remove(vault_id);
+        Ok(())
+    }
+}
+
 /// Formats the Windows Credential Manager target name: `AQPass:MFA:<vault_id_hex>`.
 pub fn credential_target_name(vault_id: &[u8; 16]) -> String {
     format!("{CRED_TARGET_PREFIX}{}", hex::encode(vault_id))
 }
 
+/// Formats the Windows Credential Manager target name for remembered keyfile paths:
+/// `AQPass:KeyfilePath:<vault_id_hex>` (strictly isolated from `AQPass:MFA:<vault_id_hex>`).
+pub fn keyfile_credential_target_name(vault_id: &[u8; 16]) -> String {
+    format!("{KEYFILE_CRED_TARGET_PREFIX}{}", hex::encode(vault_id))
+}
+
 fn dpapi_entropy_for_vault(vault_id: &[u8; 16]) -> Vec<u8> {
     let mut entropy = Vec::with_capacity(DPAPI_ENTROPY_DOMAIN.len() + vault_id.len());
     entropy.extend_from_slice(DPAPI_ENTROPY_DOMAIN);
+    entropy.extend_from_slice(vault_id);
+    entropy
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn keyfile_dpapi_entropy_for_vault(vault_id: &[u8; 16]) -> Vec<u8> {
+    let mut entropy = Vec::with_capacity(KEYFILE_DPAPI_ENTROPY_DOMAIN.len() + vault_id.len());
+    entropy.extend_from_slice(KEYFILE_DPAPI_ENTROPY_DOMAIN);
     entropy.extend_from_slice(vault_id);
     entropy
 }
@@ -231,7 +312,8 @@ pub mod windows_dpapi {
     use zeroize::{Zeroize, Zeroizing};
 
     use super::{
-        credential_target_name, dpapi_entropy_for_vault, MfaEnrollmentRecord, MfaProtectionLevel,
+        credential_target_name, dpapi_entropy_for_vault, keyfile_credential_target_name,
+        keyfile_dpapi_entropy_for_vault, KeyfilePathStore, MfaEnrollmentRecord, MfaProtectionLevel,
         MfaSecretStore,
     };
     use crate::error::MfaError;
@@ -507,6 +589,121 @@ pub mod windows_dpapi {
                 let code = unsafe { GetLastError() };
                 if code == ERROR_NOT_FOUND {
                     return Err(MfaError::EnrollmentNotFound);
+                }
+                return Err(MfaError::CredentialManagerError(code));
+            }
+            Ok(())
+        }
+    }
+
+    impl KeyfilePathStore for WindowsDpapiCredentialStore {
+        fn store_keyfile_path(&self, vault_id: &[u8; 16], path: &str) -> Result<(), MfaError> {
+            let trimmed = path.trim();
+            if trimmed.is_empty() {
+                return Err(MfaError::InvalidConfig("keyfile path cannot be empty"));
+            }
+
+            let entropy = keyfile_dpapi_entropy_for_vault(vault_id);
+            let mut protected = dpapi_protect(trimmed.as_bytes(), &entropy)?;
+
+            let target = keyfile_credential_target_name(vault_id);
+            let mut target_w = to_wide_null(&target);
+            let mut user_w = to_wide_null("AQPass");
+
+            let blob_len = u32::try_from(protected.len())
+                .map_err(|_| MfaError::StoreError("credential blob too large".to_owned()))?;
+
+            let cred = CREDENTIALW {
+                Flags: 0,
+                Type: CRED_TYPE_GENERIC,
+                TargetName: target_w.as_mut_ptr(),
+                Comment: ptr::null_mut(),
+                LastWritten: unsafe { std::mem::zeroed() },
+                CredentialBlobSize: blob_len,
+                CredentialBlob: protected.as_mut_ptr(),
+                Persist: CRED_PERSIST_LOCAL_MACHINE,
+                AttributeCount: 0,
+                Attributes: ptr::null_mut(),
+                TargetAlias: ptr::null_mut(),
+                UserName: user_w.as_mut_ptr(),
+            };
+
+            let ok = unsafe { CredWriteW(&cred, 0) };
+            if ok == 0 {
+                let code = unsafe { GetLastError() };
+                return Err(MfaError::CredentialManagerError(code));
+            }
+            Ok(())
+        }
+
+        fn load_keyfile_path(&self, vault_id: &[u8; 16]) -> Result<Zeroizing<String>, MfaError> {
+            let target = keyfile_credential_target_name(vault_id);
+            let target_w = to_wide_null(&target);
+            let mut cred_ptr: *mut CREDENTIALW = ptr::null_mut();
+
+            let ok = unsafe { CredReadW(target_w.as_ptr(), CRED_TYPE_GENERIC, 0, &mut cred_ptr) };
+            if ok == 0 {
+                let code = unsafe { GetLastError() };
+                if code == ERROR_NOT_FOUND {
+                    return Err(MfaError::KeyfilePathNotFound);
+                }
+                return Err(MfaError::CredentialManagerError(code));
+            }
+
+            let protected_blob = unsafe {
+                let cred = &*cred_ptr;
+                let blob = if cred.CredentialBlob.is_null() || cred.CredentialBlobSize == 0 {
+                    Vec::new()
+                } else {
+                    std::slice::from_raw_parts(
+                        cred.CredentialBlob,
+                        cred.CredentialBlobSize as usize,
+                    )
+                    .to_vec()
+                };
+                CredFree(cred_ptr as *const c_void);
+                blob
+            };
+
+            let entropy = keyfile_dpapi_entropy_for_vault(vault_id);
+            let plaintext = dpapi_unprotect(&protected_blob, &entropy)?;
+            let path_str = String::from_utf8(plaintext.to_vec()).map_err(|e| {
+                let mut bytes = e.into_bytes();
+                bytes.zeroize();
+                MfaError::SerializationError("invalid UTF-8 keyfile path".to_owned())
+            })?;
+            Ok(Zeroizing::new(path_str))
+        }
+
+        fn has_keyfile_path(&self, vault_id: &[u8; 16]) -> Result<bool, MfaError> {
+            let target = keyfile_credential_target_name(vault_id);
+            let target_w = to_wide_null(&target);
+            let mut cred_ptr: *mut CREDENTIALW = ptr::null_mut();
+
+            let ok = unsafe { CredReadW(target_w.as_ptr(), CRED_TYPE_GENERIC, 0, &mut cred_ptr) };
+            if ok == 0 {
+                let code = unsafe { GetLastError() };
+                if code == ERROR_NOT_FOUND {
+                    return Ok(false);
+                }
+                return Err(MfaError::CredentialManagerError(code));
+            }
+
+            unsafe {
+                CredFree(cred_ptr as *const c_void);
+            }
+            Ok(true)
+        }
+
+        fn delete_keyfile_path(&self, vault_id: &[u8; 16]) -> Result<(), MfaError> {
+            let target = keyfile_credential_target_name(vault_id);
+            let target_w = to_wide_null(&target);
+
+            let ok = unsafe { CredDeleteW(target_w.as_ptr(), CRED_TYPE_GENERIC, 0) };
+            if ok == 0 {
+                let code = unsafe { GetLastError() };
+                if code == ERROR_NOT_FOUND {
+                    return Ok(());
                 }
                 return Err(MfaError::CredentialManagerError(code));
             }

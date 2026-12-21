@@ -27,7 +27,11 @@ export const SecurityMfaModal: React.FC<SecurityMfaModalProps> = ({
   onStatusUpdated,
   onClose,
 }) => {
-  const [section, setSection] = useState<'password' | 'mfa'>('mfa');
+  const [section, setSection] = useState<'password' | 'mfa' | 'keyfile'>('mfa');
+
+  // ADR-004: DPAPI-protected remembered keyfile path management (unlocked vault only)
+  const [rememberedKeyfilePath, setRememberedKeyfilePath] = useState<string | null>(null);
+  const [rememberedKeyfileLoaded, setRememberedKeyfileLoaded] = useState(false);
 
   // Change Master Password (ALT-07 / CERT-CRIT-01)
   const [newPassword, setNewPassword] = useState('');
@@ -53,6 +57,56 @@ export const SecurityMfaModal: React.FC<SecurityMfaModalProps> = ({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+
+  const handleLoadRememberedKeyfilePath = async () => {
+    setError(null);
+    setNotice(null);
+    setBusy(true);
+    try {
+      const path = await api.getRememberedKeyfilePath();
+      setRememberedKeyfilePath(path);
+      setRememberedKeyfileLoaded(true);
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleUpdateRememberedKeyfilePath = async () => {
+    if (!status.has_keyfile_policy) return;
+    setError(null);
+    setNotice(null);
+    try {
+      const picked = await api.pickKeyfileOpenPath();
+      if (!picked) return;
+      setBusy(true);
+      await api.setRememberedKeyfilePath(picked);
+      setRememberedKeyfilePath(picked);
+      setRememberedKeyfileLoaded(true);
+      setNotice('Percorso Keyfile aggiornato e memorizzato in modo protetto (DPAPI Windows).');
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRemoveRememberedKeyfilePath = async () => {
+    setError(null);
+    setNotice(null);
+    setBusy(true);
+    try {
+      await api.setRememberedKeyfilePath(null);
+      setRememberedKeyfilePath(null);
+      setRememberedKeyfileLoaded(true);
+      setNotice('Percorso Keyfile memorizzato rimosso.');
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const buildCurrentMfaFactorParams = () => {
     const trimmed = currentMfaFactorInput.trim();
@@ -99,6 +153,10 @@ export const SecurityMfaModal: React.FC<SecurityMfaModalProps> = ({
       setPwCurrentTotp('');
       setNewPassword('');
       setConfirmNewPassword('');
+      if (removeKeyfile || newKfBytes !== null) {
+        setRememberedKeyfilePath(null);
+        setRememberedKeyfileLoaded(false);
+      }
       setRemoveKeyfile(false);
       currentKeyfile.clear();
       newKeyfile.clear();
@@ -288,6 +346,8 @@ export const SecurityMfaModal: React.FC<SecurityMfaModalProps> = ({
             className={`tab-btn ${section === 'mfa' ? 'tab-btn-active' : ''}`}
             onClick={() => {
               setSection('mfa');
+              setRememberedKeyfilePath(null);
+              setRememberedKeyfileLoaded(false);
               setError(null);
               setNotice(null);
             }}
@@ -301,12 +361,29 @@ export const SecurityMfaModal: React.FC<SecurityMfaModalProps> = ({
             className={`tab-btn ${section === 'password' ? 'tab-btn-active' : ''}`}
             onClick={() => {
               setSection('password');
+              setRememberedKeyfilePath(null);
+              setRememberedKeyfileLoaded(false);
               setError(null);
               setNotice(null);
             }}
           >
             Cambia Master Password
           </button>
+          {status.unlocked && (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={section === 'keyfile'}
+              className={`tab-btn ${section === 'keyfile' ? 'tab-btn-active' : ''}`}
+              onClick={() => {
+                setSection('keyfile');
+                setError(null);
+                setNotice(null);
+              }}
+            >
+              Percorso Keyfile
+            </button>
+          )}
         </div>
 
         {error && (
@@ -320,7 +397,68 @@ export const SecurityMfaModal: React.FC<SecurityMfaModalProps> = ({
           </div>
         )}
 
-        {section === 'password' ? (
+        {section === 'keyfile' && status.unlocked ? (
+          <div className="stack-md">
+            <p className="muted-text">
+              Gestisci il percorso locale del Keyfile cifrato con DPAPI Windows (opt-in). Il
+              contenuto del Keyfile non viene mai copiato né salvato: viene memorizzato solo il
+              percorso per velocizzare lo sblocco.
+            </p>
+
+            {!status.has_keyfile_policy && (
+              <div className="banner banner-info" role="note">
+                Questo vault non utilizza un Keyfile: il salvataggio del percorso Keyfile è
+                disabilitato. Puoi comunque rimuovere un eventuale percorso residuo.
+              </div>
+            )}
+
+            {rememberedKeyfileLoaded ? (
+              <div className="field-group">
+                <span className="field-label">Percorso Keyfile memorizzato</span>
+                {rememberedKeyfilePath ? (
+                  <code className="code-block">{rememberedKeyfilePath}</code>
+                ) : (
+                  <span className="muted-text">
+                    Nessun percorso Keyfile memorizzato per questo vault.
+                  </span>
+                )}
+              </div>
+            ) : (
+              <p className="muted-text">
+                Per sicurezza il percorso viene letto da DPAPI solo su richiesta esplicita.
+              </p>
+            )}
+
+            <div className="actions-row">
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => void handleLoadRememberedKeyfilePath()}
+                disabled={busy}
+              >
+                {rememberedKeyfileLoaded
+                  ? 'Aggiorna visualizzazione'
+                  : 'Visualizza percorso memorizzato'}
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => void handleUpdateRememberedKeyfilePath()}
+                disabled={busy || !status.has_keyfile_policy}
+              >
+                Aggiorna percorso Keyfile...
+              </button>
+              <button
+                type="button"
+                className="btn btn-danger"
+                onClick={() => void handleRemoveRememberedKeyfilePath()}
+                disabled={busy}
+              >
+                Dimentica percorso
+              </button>
+            </div>
+          </div>
+        ) : section === 'password' ? (
           <form className="stack-md" onSubmit={(e) => void handleChangeMasterPassword(e)} autoComplete="off">
             <div className="field-group">
               <label htmlFor="sec-cur-pw" className="field-label">

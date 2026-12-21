@@ -36,23 +36,28 @@ let lastActivityTouchMs = 0;
 const ACTIVITY_THROTTLE_MS = 15_000;
 
 export const api = {
-  // === Vault lifecycle (8 commands) ===
+  // === Vault lifecycle (11 commands) ===
   inspectVaultPolicy: (vaultPath: string) =>
     invoke<VaultPolicySummary>('inspect_vault_policy', { vaultPath }),
 
   createVault: (params: {
     vaultPath: string;
     masterPassword: string;
-    keyfileBytes: number[] | null;
+    keyfileBytes?: number[] | null;
     enableTotpMfa: boolean;
+    keyfilePath?: string | null;
+    rememberKeyfilePath?: boolean | null;
   }) => invoke<CreateVaultResponse>('create_vault', params),
 
   unlockVault: (params: {
     vaultPath: string;
     masterPassword: string;
-    keyfileBytes: number[] | null;
-    totpCode: string | null;
-    recoveryCode: string | null;
+    keyfileBytes?: number[] | null;
+    totpCode?: string | null;
+    recoveryCode?: string | null;
+    keyfilePath?: string | null;
+    useRememberedKeyfile?: boolean | null;
+    rememberKeyfilePath?: boolean | null;
   }) => invoke<VaultStatus>('unlock_vault', params),
 
   lockVault: () => invoke<VaultStatus>('lock_vault'),
@@ -85,6 +90,14 @@ export const api = {
 
   generateKeyfileToPath: (targetPath: string) =>
     invoke<KeyfileGeneratedDto>('generate_keyfile_to_path', { targetPath }),
+
+  forgetRememberedKeyfilePath: (vaultPath: string | null = null) =>
+    invoke<void>('forget_remembered_keyfile_path', { vaultPath }),
+
+  getRememberedKeyfilePath: () => invoke<string | null>('get_remembered_keyfile_path'),
+
+  setRememberedKeyfilePath: (keyfilePath: string | null) =>
+    invoke<void>('set_remembered_keyfile_path', { keyfilePath }),
 
   // === Entries, Folders, Recovery Codes & Chrome Namespace (12 commands) ===
   listFolders: () => invoke<VaultFolder[]>('list_folders'),
@@ -129,7 +142,14 @@ export const api = {
     totpCodeInput: string;
     currentMasterPassword: string;
     currentKeyfileBytes: number[] | null;
-  }) => invoke<MfaEnrollmentConfirmResponse>('confirm_mfa_enrollment', params),
+    currentKeyfilePath?: string | null;
+  }) =>
+    invoke<MfaEnrollmentConfirmResponse>('confirm_mfa_enrollment', {
+      totpCodeInput: params.totpCodeInput,
+      currentMasterPassword: params.currentMasterPassword,
+      currentKeyfileBytes: params.currentKeyfileBytes,
+      currentKeyfilePath: params.currentKeyfilePath ?? null,
+    }),
 
   disableVaultMfa: (params: {
     currentMasterPassword: string;
@@ -326,6 +346,19 @@ export const api = {
       const selected = await save({
         defaultPath: 'aqpass-keyfile.keyx',
         filters: [{ name: 'AQ-Pass Keyfile (.keyx)', extensions: ['keyx', 'key', 'bin'] }],
+      });
+      return typeof selected === 'string' ? selected : null;
+    }),
+
+  pickKeyfileOpenPath: async (): Promise<string | null> =>
+    withNativeDialogFocusRestore(async () => {
+      const selected = await open({
+        title: 'Seleziona Keyfile (.keyx / .key / .bin)',
+        multiple: false,
+        directory: false,
+        filters: [
+          { name: 'AQ-Pass Keyfile (.keyx, .key, .bin)', extensions: ['keyx', 'key', 'bin'] },
+        ],
       });
       return typeof selected === 'string' ? selected : null;
     }),

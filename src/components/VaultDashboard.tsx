@@ -7,6 +7,7 @@ import type {
   EntryMetadata,
   EntrySource,
   LiveTotpCodeDto,
+  QrMatrixDto,
   RecoveryCodeUsedPolicy,
   RevealedEntrySecret,
   SaveEntryInput,
@@ -17,6 +18,7 @@ import { BackupRestoreView } from './BackupRestoreView';
 import { ChromeImportView } from './ChromeImportView';
 import { EntryEditorForm } from './EntryEditorForm';
 import { ImportExportView } from './ImportExportView';
+import { QrCodeSvg } from './QrCodeSvg';
 import { CountdownBar } from './RevealCountdown';
 import { formatProtectionBadge, SecurityMfaModal } from './SecurityMfaModal';
 
@@ -93,6 +95,8 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
 
   const [selectedEntryId, setSelectedEntryId] = useState<string | null>(null);
   const [revealedSecret, setRevealedSecret] = useState<RevealedEntrySecret | null>(null);
+  const [showEntryQr, setShowEntryQr] = useState(false);
+  const [entryQrMatrix, setEntryQrMatrix] = useState<QrMatrixDto | null>(null);
   const [editingForm, setEditingForm] = useState<SaveEntryInput | null>(null);
   const [initialFormSnapshot, setInitialFormSnapshot] = useState<string>('');
   const [pendingRecoveryCodes, setPendingRecoveryCodes] = useState<string>('');
@@ -116,6 +120,23 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
       pendingRecoveryCodes.trim().length > 0
     );
   }, [editingForm, initialFormSnapshot, pendingRecoveryCodes]);
+
+  const clearEntryQr = useCallback(() => {
+    setShowEntryQr(false);
+    setEntryQrMatrix(null);
+  }, []);
+
+  useEffect(() => {
+    clearEntryQr();
+  }, [selectedEntryId, activeTab, clearEntryQr]);
+
+  useEffect(() => {
+    if (!showEntryQr) return;
+    const autoHideTimer = window.setTimeout(() => {
+      clearEntryQr();
+    }, 60_000);
+    return () => window.clearTimeout(autoHideTimer);
+  }, [showEntryQr, clearEntryQr]);
 
   const refreshData = useCallback(async () => {
     try {
@@ -149,6 +170,8 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
         .checkAutolock()
         .then((res) => {
           if (res.locked) {
+            clearEntryQr();
+            setRevealedSecret(null);
             onLocked({
               ...status,
               unlocked: false,
@@ -171,7 +194,7 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
       window.removeEventListener('keydown', onUserActivity);
       window.clearInterval(timer);
     };
-  }, [onLocked, onStatusUpdated, status]);
+  }, [clearEntryQr, onLocked, onStatusUpdated, status]);
 
   const chromeProfiles = useMemo(() => {
     const counts = new Map<string, number>();
@@ -241,6 +264,7 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
     setInitialFormSnapshot('');
     setPendingRecoveryCodes('');
     setRevealedSecret(null);
+    clearEntryQr();
     setRecoveryCodesOpen(false);
     setEntryRecoveryCodes([]);
     setQuickRecoveryText('');
@@ -255,6 +279,7 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
     setInitialFormSnapshot('');
     setPendingRecoveryCodes('');
     setRevealedSecret(null);
+    clearEntryQr();
     setRecoveryCodesOpen(false);
     setEntryRecoveryCodes([]);
     setQuickRecoveryText('');
@@ -268,6 +293,7 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
     const fresh = emptyEntryForm(defaultFolder);
     setActiveTab('vault');
     setRevealedSecret(null);
+    clearEntryQr();
     setRecoveryCodesOpen(false);
     setEntryRecoveryCodes([]);
     setQuickRecoveryText('');
@@ -312,6 +338,7 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
         favorite: entry.favorite,
       };
       setRevealedSecret(null);
+      clearEntryQr();
       setRecoveryCodesOpen(false);
       setEntryRecoveryCodes([]);
       setQuickRecoveryText('');
@@ -348,6 +375,7 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
       setInitialFormSnapshot('');
       setPendingRecoveryCodes('');
       setRevealedSecret(null);
+      clearEntryQr();
       setRecoveryCodesOpen(false);
       setEntryRecoveryCodes([]);
       setSelectedEntryId(saved.id);
@@ -494,6 +522,7 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
         setSelectedEntryId(null);
       }
       setRevealedSecret(null);
+      clearEntryQr();
       setEditingForm(null);
       setNotice(`Voce "${entry.title}" eliminata.`);
       await refreshData();
@@ -568,9 +597,32 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
     }
   };
 
+  const handleToggleEntryQr = async (entryId: string) => {
+    if (showEntryQr) {
+      clearEntryQr();
+      return;
+    }
+    setError(null);
+    setBusy(true);
+    try {
+      const secret = await api.revealEntrySecret(entryId, true);
+      if (!secret.totp_qr_matrix) {
+        setError('QR Code TOTP non disponibile per questa voce.');
+        return;
+      }
+      setEntryQrMatrix(secret.totp_qr_matrix);
+      setShowEntryQr(true);
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleLock = async () => {
     setEditingForm(null);
     setRevealedSecret(null);
+    clearEntryQr();
     try {
       const locked = await api.lockVault();
       onLocked(locked);
@@ -983,7 +1035,10 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
                         <button
                           type="button"
                           className="btn btn-ghost btn-sm"
-                          onClick={() => setRevealedSecret(null)}
+                          onClick={() => {
+                            setRevealedSecret(null);
+                            clearEntryQr();
+                          }}
                         >
                           Nascondi Segreti
                         </button>
@@ -1039,14 +1094,24 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
                               <span className="muted-text">Generazione codice live...</span>
                             )}
                           </div>
-                          <button
-                            type="button"
-                            className="btn btn-secondary btn-sm"
-                            onClick={() => void handleCopyLiveTotp(selectedEntry)}
-                            disabled={busy}
-                          >
-                            Copia TOTP
-                          </button>
+                          <div className="actions-row">
+                            <button
+                              type="button"
+                              className="btn btn-secondary btn-sm"
+                              onClick={() => void handleCopyLiveTotp(selectedEntry)}
+                              disabled={busy}
+                            >
+                              Copia TOTP
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-secondary btn-sm"
+                              onClick={() => void handleToggleEntryQr(selectedEntry.id)}
+                              disabled={busy}
+                            >
+                              {showEntryQr ? 'Nascondi QR Code' : 'Mostra QR Code'}
+                            </button>
+                          </div>
                         </div>
                         <CountdownBar
                           remaining={
@@ -1057,6 +1122,17 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
                           total={selectedLiveTotp?.period ?? 30}
                           ariaLabel="Tempo residuo codice TOTP"
                         />
+                        {showEntryQr && entryQrMatrix && (
+                          <div className="stack-xs">
+                            <QrCodeSvg
+                              matrix={entryQrMatrix}
+                              label={`QR Code 2FA per ${selectedEntry.title}`}
+                            />
+                            <p className="muted-text">
+                              Inquadra con un nuovo smartphone per trasferire il 2FA
+                            </p>
+                          </div>
+                        )}
                       </div>
                     ) : (
                       <p className="muted-text">

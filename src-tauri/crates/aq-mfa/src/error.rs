@@ -24,6 +24,9 @@ pub enum MfaError {
     #[error("MFA enrollment not found for vault")]
     EnrollmentNotFound,
 
+    #[error("remembered keyfile path not found for vault")]
+    KeyfilePathNotFound,
+
     #[error("invalid recovery code")]
     InvalidRecoveryCode,
 

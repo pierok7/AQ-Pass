@@ -67,7 +67,7 @@ cargo test --manifest-path src-tauri/Cargo.toml --package aq-pass --features cus
 npm test
 
 # 4. Portable build & offline smoke-test (Windows)
-.\scripts\build-release.ps1 -Version v1.1.0
+.\scripts\build-release.ps1 -Version v1.2.1
 ```
 
 ---

@@ -89,6 +89,32 @@ impl aq_mfa::MfaSecretStore for UnsupportedMfaStore {
 }
 
 #[cfg(not(windows))]
+impl aq_mfa::KeyfilePathStore for UnsupportedMfaStore {
+    fn store_keyfile_path(&self, _vault_id: &[u8; 16], _path: &str) -> Result<(), aq_mfa::MfaError> {
+        Err(aq_mfa::MfaError::StoreError(
+            "OS DPAPI Keyfile Path Store non supportato su questa piattaforma".to_owned(),
+        ))
+    }
+
+    fn load_keyfile_path(
+        &self,
+        _vault_id: &[u8; 16],
+    ) -> Result<zeroize::Zeroizing<String>, aq_mfa::MfaError> {
+        Err(aq_mfa::MfaError::StoreError(
+            "OS DPAPI Keyfile Path Store non supportato su questa piattaforma".to_owned(),
+        ))
+    }
+
+    fn has_keyfile_path(&self, _vault_id: &[u8; 16]) -> Result<bool, aq_mfa::MfaError> {
+        Ok(false)
+    }
+
+    fn delete_keyfile_path(&self, _vault_id: &[u8; 16]) -> Result<(), aq_mfa::MfaError> {
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
 pub type ActiveMfaStore = UnsupportedMfaStore;
 
 #[cfg(not(windows))]

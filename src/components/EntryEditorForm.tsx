@@ -95,9 +95,11 @@ export const EntryEditorForm: React.FC<EntryEditorFormProps> = ({
         return;
       }
       setQrBusy(true);
-      const raw = new Uint8Array(await file.arrayBuffer());
-      const imageBytes = Array.from(raw);
+      let raw: Uint8Array | null = null;
+      let imageBytes: number[] | null = null;
       try {
+        raw = new Uint8Array(await file.arrayBuffer());
+        imageBytes = Array.from(raw);
         const decoded = await api.decodeQrImageOffline({
           imageBytes,
           sourceFilePath: null,
@@ -107,8 +109,8 @@ export const EntryEditorForm: React.FC<EntryEditorFormProps> = ({
       } catch (err) {
         setInlineError(String(err));
       } finally {
-        raw.fill(0);
-        imageBytes.fill(0);
+        raw?.fill(0);
+        imageBytes?.fill(0);
         setQrBusy(false);
       }
     },

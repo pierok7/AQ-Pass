@@ -304,8 +304,14 @@ mod tests {
     }
 
     #[cfg(windows)]
+    static PAGE_LOCK_TEST_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(windows)]
     #[test]
     fn locked_secret_buffer_refcounts_pages_and_unlocks_after_explicit_zeroize() {
+        let _guard = PAGE_LOCK_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let buf = LockedSecretBuffer::from_slice(b"secret-before-explicit-zeroize!!");
         assert!(buf.is_memory_locked());
         let ptr = buf.as_bytes().as_ptr();
@@ -325,6 +331,10 @@ mod tests {
 
     #[test]
     fn locked_secret_buffer_virtual_lock_redaction_and_zeroize() {
+        #[cfg(windows)]
+        let _guard = PAGE_LOCK_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let raw = b"32-byte-top-secret-key-material!".to_vec();
         let mut buf = LockedSecretBuffer::new(raw.clone());
         assert_eq!(buf.as_bytes(), raw.as_slice());

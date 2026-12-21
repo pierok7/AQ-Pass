@@ -6,7 +6,7 @@
 use std::time::Instant;
 
 use aq_crypto::SecretString;
-use aq_mfa::{totp_code, OtpAuthUri};
+use aq_mfa::{generate_qr_matrix, totp_code, OtpAuthUri};
 use aq_platform::{ClipboardBackend, DEFAULT_CLIPBOARD_CLEAR_SECS};
 use aq_vault::{
     AccountRecoveryCode, CustomField, EntryMetadata, EntrySource, PasswordHistoryItem,
@@ -162,6 +162,10 @@ pub fn reveal_entry_secret_core<B: ClipboardBackend>(
         None
     };
 
+    let totp_qr_matrix = exposed_totp_uri
+        .as_deref()
+        .and_then(|uri| generate_qr_matrix(uri).ok());
+
     let custom_fields = secret
         .custom_fields
         .iter()
@@ -188,6 +192,7 @@ pub fn reveal_entry_secret_core<B: ClipboardBackend>(
         password: secret.password.expose_secret().to_owned(),
         notes: secret.notes.expose_secret().to_owned(),
         totp_uri: exposed_totp_uri,
+        totp_qr_matrix,
         current_totp_code,
         totp_remaining_secs,
         custom_fields,

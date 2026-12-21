@@ -25,6 +25,7 @@ pub struct VaultPolicySummary {
     pub vault_id: String,
     pub format_version: u16,
     pub requires_keyfile: bool,
+    pub has_remembered_keyfile: bool,
     pub requires_totp: bool,
     pub requires_fido2: bool,
     pub has_erk_recovery: bool,
@@ -203,6 +204,7 @@ pub struct RevealedEntrySecret {
     pub password: String,
     pub notes: String,
     pub totp_uri: Option<String>,
+    pub totp_qr_matrix: Option<QrMatrixDto>,
     pub current_totp_code: Option<String>,
     #[zeroize(skip)]
     pub totp_remaining_secs: Option<u64>,
@@ -219,6 +221,10 @@ impl fmt::Debug for RevealedEntrySecret {
             .field("password", &REDACTED)
             .field("notes", &REDACTED)
             .field("totp_uri", &self.totp_uri.as_ref().map(|_| REDACTED))
+            .field(
+                "totp_qr_matrix",
+                &self.totp_qr_matrix.as_ref().map(|_| REDACTED),
+            )
             .field(
                 "current_totp_code",
                 &self.current_totp_code.as_ref().map(|_| REDACTED),

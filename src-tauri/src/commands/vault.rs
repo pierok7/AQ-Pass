@@ -23,9 +23,9 @@ use aq_crypto::{
     KdfParams, UnlockFactors,
 };
 use aq_mfa::{
-    generate_qr_matrix, MfaEnrollmentRecord, MfaError, MfaProtectionLevel, MfaSecretStore,
-    MfaUnlockGate, OtpAlgorithm, OtpAuthUri, PendingMfaConsumption, TotpConfig, DEFAULT_OTP_DIGITS,
-    DEFAULT_TOTP_PERIOD,
+    generate_qr_matrix, KeyfilePathStore, MfaEnrollmentRecord, MfaError, MfaProtectionLevel,
+    MfaSecretStore, MfaUnlockGate, OtpAlgorithm, OtpAuthUri, PendingMfaConsumption, TotpConfig,
+    DEFAULT_OTP_DIGITS, DEFAULT_TOTP_PERIOD,
 };
 use aq_platform::{ClipboardBackend, LockReason};
 use aq_vault::{inspect_header, VaultSession};
@@ -47,15 +47,28 @@ use crate::path_guard::{
 use crate::state::{default_mfa_store, AppState, CoreState, PendingMfaEnrollment};
 
 const UNIFORM_UNLOCK_ERROR: &str = "Credenziali o fattore MFA non validi";
+const MISSING_REMEMBERED_KEYFILE_ERROR: &str = "Il Keyfile memorizzato non è disponibile su disco (supporto rimovibile scollegato o file spostato). Ricollega il supporto oppure clicca \"Dimentica\" per selezionare un altro Keyfile.";
 
-pub fn inspect_vault_policy_core(vault_path: &str) -> Result<VaultPolicySummary, String> {
+pub fn inspect_vault_policy_with_store<S: KeyfilePathStore>(
+    vault_path: &str,
+    keyfile_store: Option<&S>,
+) -> Result<VaultPolicySummary, String> {
     let validated = validate_local_path(vault_path, PathPolicy::VaultExisting)?;
     let prefix = read_header_prefix(&validated)?;
     let header = inspect_header(&prefix).map_err(|e| format!("Header .aqp non valido: {e}"))?;
+    let requires_keyfile = header.factor_policy_flags.contains(FactorPolicyFlags::KEYFILE);
+    let has_remembered_keyfile = if requires_keyfile {
+        keyfile_store
+            .and_then(|store| store.has_keyfile_path(&header.vault_id).ok())
+            .unwrap_or(false)
+    } else {
+        false
+    };
     Ok(VaultPolicySummary {
         vault_id: Uuid::from_bytes(header.vault_id).to_string(),
         format_version: header.format_version,
-        requires_keyfile: header.factor_policy_flags.contains(FactorPolicyFlags::KEYFILE),
+        requires_keyfile,
+        has_remembered_keyfile,
         requires_totp: header.factor_policy_flags.requires_os_pepper(),
         requires_fido2: header
             .factor_policy_flags
@@ -67,6 +80,11 @@ pub fn inspect_vault_policy_core(vault_path: &str) -> Result<VaultPolicySummary,
     })
 }
 
+pub fn inspect_vault_policy_core(vault_path: &str) -> Result<VaultPolicySummary, String> {
+    let store = default_mfa_store().ok();
+    inspect_vault_policy_with_store(vault_path, store.as_ref())
+}
+
 #[tauri::command]
 pub async fn inspect_vault_policy(vault_path: String) -> Result<VaultPolicySummary, String> {
     tauri::async_runtime::spawn_blocking(move || inspect_vault_policy_core(&vault_path))
@@ -74,25 +92,52 @@ pub async fn inspect_vault_policy(vault_path: String) -> Result<VaultPolicySumma
         .map_err(|e| format!("Errore task ispezione header vault: {e}"))?
 }
 
-/// Core testable implementation of `create_vault` (`CERT-ALT-07`, `CERT-MED-05`, `MED-02`).
-///
-/// When `enable_totp_mfa` is `true`, the `.aqp` vault is created WITHOUT activating the MFA gate
-/// yet, and a `PendingMfaEnrollment` is staged in RAM returning the QR/secret so the user confirms
-/// possession of the 1st TOTP code via `confirm_mfa_enrollment` (zero lockout risk).
-pub fn create_vault_core<B: ClipboardBackend, S: MfaSecretStore>(
+/// Core testable implementation of `create_vault` with ADR-004 keyfile path & DPAPI remember options.
+#[allow(clippy::too_many_arguments)]
+pub fn create_vault_with_options_core<B: ClipboardBackend, S: MfaSecretStore + KeyfilePathStore>(
     core: &mut CoreState<B>,
-    _mfa_store: &S,
+    mfa_store: &S,
     vault_path: &str,
     master_password: String,
     keyfile_bytes: Option<Vec<u8>>,
     enable_totp_mfa: bool,
     kdf_params: KdfParams,
+    keyfile_path: Option<&str>,
+    remember_keyfile_path: Option<bool>,
 ) -> Result<CreateVaultResponse, String> {
     let validated_path = validate_local_path(vault_path, PathPolicy::VaultCreate)?;
     let mut pw_guard = Zeroizing::new(master_password);
     validate_master_password_policy(&pw_guard)?;
 
-    let mut kf_guard = consume_keyfile_bytes(keyfile_bytes);
+    let keyfile_path_opt = keyfile_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let remember_kf = remember_keyfile_path.unwrap_or(false);
+    if remember_kf && keyfile_path_opt.is_none() {
+        pw_guard.zeroize();
+        return Err(
+            "Per ricordare il percorso del Keyfile è necessario specificare un file Keyfile locale."
+                .to_owned(),
+        );
+    }
+
+    let mut kf_path_to_remember: Option<Zeroizing<String>> = None;
+    let mut kf_guard = if let Some(raw_kf_path) = keyfile_path_opt {
+        let validated_kf = validate_local_path(&raw_kf_path, PathPolicy::KeyfileExisting)?;
+        let bytes = read_capped_file(&validated_kf, MAX_KEYFILE_BYTES)?;
+        if bytes.is_empty() {
+            pw_guard.zeroize();
+            return Err("Il file Keyfile selezionato è vuoto".to_owned());
+        }
+        if remember_kf {
+            kf_path_to_remember = Some(Zeroizing::new(validated_kf.to_string_lossy().into_owned()));
+        }
+        Some(bytes)
+    } else {
+        consume_keyfile_bytes(keyfile_bytes)
+    };
+
     if let Some(ref kf) = kf_guard {
         if (kf.len() as u64) > MAX_KEYFILE_BYTES {
             pw_guard.zeroize();
@@ -127,6 +172,13 @@ pub fn create_vault_core<B: ClipboardBackend, S: MfaSecretStore>(
         .map_err(|e| format!("Errore cifratura iniziale vault: {e}"))?;
     atomic_write_file(&validated_path, &sealed)
         .map_err(|e| format!("Errore scrittura atomica file .aqp: {e}"))?;
+
+    // ADR-004: store remembered keyfile path via DPAPI ONLY AFTER vault creation succeeded.
+    if let Some(path_to_remember) = kf_path_to_remember {
+        mfa_store
+            .store_keyfile_path(&vault_id_bytes, path_to_remember.as_str())
+            .map_err(|e| format!("Errore salvataggio percorso Keyfile protetto (DPAPI): {e}"))?;
+    }
 
     let (pending_enrollment, otpauth_uri, qr_matrix, secret_base32) = if enable_totp_mfa {
         let totp_cfg = TotpConfig::generate_random(
@@ -188,6 +240,29 @@ pub fn create_vault_core<B: ClipboardBackend, S: MfaSecretStore>(
     })
 }
 
+/// Core testable implementation of `create_vault` (`CERT-ALT-07`, `CERT-MED-05`, `MED-02`).
+pub fn create_vault_core<B: ClipboardBackend, S: MfaSecretStore + KeyfilePathStore>(
+    core: &mut CoreState<B>,
+    mfa_store: &S,
+    vault_path: &str,
+    master_password: String,
+    keyfile_bytes: Option<Vec<u8>>,
+    enable_totp_mfa: bool,
+    kdf_params: KdfParams,
+) -> Result<CreateVaultResponse, String> {
+    create_vault_with_options_core(
+        core,
+        mfa_store,
+        vault_path,
+        master_password,
+        keyfile_bytes,
+        enable_totp_mfa,
+        kdf_params,
+        None,
+        None,
+    )
+}
+
 #[tauri::command]
 pub async fn create_vault(
     state: State<'_, AppState>,
@@ -195,22 +270,58 @@ pub async fn create_vault(
     master_password: String,
     keyfile_bytes: Option<Vec<u8>>,
     enable_totp_mfa: bool,
+    keyfile_path: Option<String>,
+    remember_keyfile_path: Option<bool>,
 ) -> Result<CreateVaultResponse, String> {
     let validated_path = validate_local_path(&vault_path, PathPolicy::VaultCreate)?;
     let mut pw_guard = Zeroizing::new(master_password);
     validate_master_password_policy(&pw_guard)?;
 
-    let mut kf_guard = consume_keyfile_bytes(keyfile_bytes);
+    let keyfile_path_opt = keyfile_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let remember_kf = remember_keyfile_path.unwrap_or(false);
+    if remember_kf && keyfile_path_opt.is_none() {
+        pw_guard.zeroize();
+        return Err(
+            "Per ricordare il percorso del Keyfile è necessario specificare un file Keyfile locale."
+                .to_owned(),
+        );
+    }
+
+    if enable_totp_mfa || remember_kf {
+        // Fail early on unsupported platforms before creating the vault file
+        let _ = default_mfa_store()?;
+    }
+
+    let (mut kf_guard, kf_path_to_remember) = if let Some(raw_kf_path) = keyfile_path_opt {
+        let validated_kf = validate_local_path(&raw_kf_path, PathPolicy::KeyfileExisting)?;
+        let remember_str = if remember_kf {
+            Some(Zeroizing::new(validated_kf.to_string_lossy().into_owned()))
+        } else {
+            None
+        };
+        let bytes = tauri::async_runtime::spawn_blocking(move || {
+            read_capped_file(&validated_kf, MAX_KEYFILE_BYTES)
+        })
+        .await
+        .map_err(|e| format!("Errore task lettura Keyfile: {e}"))??;
+        if bytes.is_empty() {
+            pw_guard.zeroize();
+            return Err("Il file Keyfile selezionato è vuoto".to_owned());
+        }
+        (Some(bytes), remember_str)
+    } else {
+        (consume_keyfile_bytes(keyfile_bytes), None)
+    };
+
     if let Some(ref kf) = kf_guard {
         if (kf.len() as u64) > MAX_KEYFILE_BYTES {
             pw_guard.zeroize();
             return Err("Keyfile supera il limite massimo consentito (10 MiB)".to_owned());
         }
-    }
-
-    if enable_totp_mfa {
-        // Fail early on unsupported platforms before creating the vault file
-        let _ = default_mfa_store()?;
     }
 
     let protection_level = active_store_protection_level();
@@ -245,6 +356,16 @@ pub async fn create_vault(
                 .map_err(|e| format!("Errore cifratura iniziale vault: {e}"))?;
             atomic_write_file(&validated_path, &sealed)
                 .map_err(|e| format!("Errore scrittura atomica file .aqp: {e}"))?;
+
+            // ADR-004: store remembered keyfile path via DPAPI ONLY AFTER vault creation succeeded.
+            if let Some(path_to_remember) = kf_path_to_remember {
+                let store = default_mfa_store()?;
+                store
+                    .store_keyfile_path(&vault_id_bytes, path_to_remember.as_str())
+                    .map_err(|e| {
+                        format!("Errore salvataggio percorso Keyfile protetto (DPAPI): {e}")
+                    })?;
+            }
 
             if enable_totp_mfa {
                 let totp_cfg = TotpConfig::generate_random(
@@ -322,8 +443,12 @@ fn format_mfa_lockout_error(retry_after_secs: u64) -> String {
     format!("Troppi tentativi falliti. Riprova tra {retry_after_secs} secondi.")
 }
 
-/// Core testable implementation of `unlock_vault` (`ALT-01` + `MED-01` + `CERT-MED-06` two-phase MFA).
-pub fn unlock_vault_core<B: ClipboardBackend, S: MfaSecretStore>(
+/// Core testable implementation of `unlock_vault` with ADR-004 keyfile path & DPAPI remember options.
+#[allow(clippy::too_many_arguments)]
+pub fn unlock_vault_with_keyfile_options_core<
+    B: ClipboardBackend,
+    S: MfaSecretStore + KeyfilePathStore,
+>(
     core: &mut CoreState<B>,
     mfa_store: &S,
     vault_path: &str,
@@ -331,13 +456,77 @@ pub fn unlock_vault_core<B: ClipboardBackend, S: MfaSecretStore>(
     keyfile_bytes: Option<Vec<u8>>,
     totp_code_input: Option<String>,
     recovery_code_input: Option<String>,
+    keyfile_path: Option<&str>,
+    use_remembered_keyfile: Option<bool>,
+    remember_keyfile_path: Option<bool>,
 ) -> Result<VaultStatusDto, String> {
     let validated_path = validate_local_path(vault_path, PathPolicy::VaultExisting)?;
     let mut pw_guard = Zeroizing::new(master_password);
-    let mut kf_guard = consume_keyfile_bytes(keyfile_bytes);
 
     let data = read_capped_file(&validated_path, MAX_VAULT_FILE_BYTES)?;
     let header = inspect_header(&data).map_err(|e| format!("File .aqp non valido: {e}"))?;
+
+    let mut kf_path_to_remember: Option<Zeroizing<String>> = None;
+    let keyfile_path_opt = keyfile_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let mut kf_guard = if use_remembered_keyfile.unwrap_or(false) {
+        let remembered = match mfa_store.load_keyfile_path(&header.vault_id) {
+            Ok(p) => p,
+            Err(MfaError::KeyfilePathNotFound) => {
+                pw_guard.zeroize();
+                return Err(
+                    "Nessun percorso Keyfile memorizzato per questo vault. Seleziona manualmente il Keyfile."
+                        .to_owned(),
+                );
+            }
+            Err(e) => {
+                pw_guard.zeroize();
+                return Err(format!(
+                    "Impossibile leggere il percorso Keyfile memorizzato (DPAPI): {e}"
+                ));
+            }
+        };
+        let validated_kf = match validate_local_path(remembered.as_str(), PathPolicy::KeyfileExisting) {
+            Ok(p) => p,
+            Err(_) => {
+                drop(remembered);
+                pw_guard.zeroize();
+                return Err(MISSING_REMEMBERED_KEYFILE_ERROR.to_owned());
+            }
+        };
+        drop(remembered);
+        let bytes = match read_capped_file(&validated_kf, MAX_KEYFILE_BYTES) {
+            Ok(b) if !b.is_empty() => b,
+            _ => {
+                pw_guard.zeroize();
+                return Err(MISSING_REMEMBERED_KEYFILE_ERROR.to_owned());
+            }
+        };
+        Some(bytes)
+    } else if let Some(raw_kf_path) = keyfile_path_opt {
+        let validated_kf = validate_local_path(&raw_kf_path, PathPolicy::KeyfileExisting)?;
+        let bytes = read_capped_file(&validated_kf, MAX_KEYFILE_BYTES)?;
+        if bytes.is_empty() {
+            pw_guard.zeroize();
+            return Err("Il file Keyfile selezionato è vuoto".to_owned());
+        }
+        if remember_keyfile_path.unwrap_or(false) {
+            kf_path_to_remember = Some(Zeroizing::new(validated_kf.to_string_lossy().into_owned()));
+        }
+        Some(bytes)
+    } else {
+        let guard = consume_keyfile_bytes(keyfile_bytes);
+        if let Some(ref kf) = guard {
+            if (kf.len() as u64) > MAX_KEYFILE_BYTES {
+                pw_guard.zeroize();
+                return Err("Keyfile supera il limite massimo consentito (10 MiB)".to_owned());
+            }
+        }
+        guard
+    };
 
     if header.factor_policy_flags.contains(FactorPolicyFlags::KEYFILE) && kf_guard.is_none() {
         pw_guard.zeroize();
@@ -435,6 +624,15 @@ pub fn unlock_vault_core<B: ClipboardBackend, S: MfaSecretStore>(
         .map_err(|_| UNIFORM_UNLOCK_ERROR.to_owned())?;
     }
 
+    // ADR-004: store remembered keyfile path via DPAPI ONLY AFTER Argon2id + AEAD + MFA unlock succeeded.
+    if let Some(path_to_remember) = kf_path_to_remember {
+        if header.factor_policy_flags.contains(FactorPolicyFlags::KEYFILE) {
+            mfa_store
+                .store_keyfile_path(&header.vault_id, path_to_remember.as_str())
+                .map_err(|e| format!("Errore salvataggio percorso Keyfile protetto (DPAPI): {e}"))?;
+        }
+    }
+
     core.session_epoch = core.session_epoch.wrapping_add(1);
     core.payload_revision = 0;
     core.session = Some(session);
@@ -451,7 +649,32 @@ pub fn unlock_vault_core<B: ClipboardBackend, S: MfaSecretStore>(
     Ok(core.status())
 }
 
+/// Core testable implementation of `unlock_vault` (`ALT-01` + `MED-01` + `CERT-MED-06` two-phase MFA).
+pub fn unlock_vault_core<B: ClipboardBackend, S: MfaSecretStore + KeyfilePathStore>(
+    core: &mut CoreState<B>,
+    mfa_store: &S,
+    vault_path: &str,
+    master_password: String,
+    keyfile_bytes: Option<Vec<u8>>,
+    totp_code_input: Option<String>,
+    recovery_code_input: Option<String>,
+) -> Result<VaultStatusDto, String> {
+    unlock_vault_with_keyfile_options_core(
+        core,
+        mfa_store,
+        vault_path,
+        master_password,
+        keyfile_bytes,
+        totp_code_input,
+        recovery_code_input,
+        None,
+        None,
+        None,
+    )
+}
+
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn unlock_vault(
     state: State<'_, AppState>,
     vault_path: String,
@@ -459,13 +682,15 @@ pub async fn unlock_vault(
     keyfile_bytes: Option<Vec<u8>>,
     totp_code: Option<String>,
     recovery_code: Option<String>,
+    keyfile_path: Option<String>,
+    use_remembered_keyfile: Option<bool>,
+    remember_keyfile_path: Option<bool>,
 ) -> Result<VaultStatusDto, String> {
     // CERT-MED-06: serialize unlock attempts so concurrent calls cannot bypass MFA backoff during Argon2id
     let _unlock_guard = state.unlock_lock.lock().await;
 
     let validated_path = validate_local_path(&vault_path, PathPolicy::VaultExisting)?;
     let mut pw_guard = Zeroizing::new(master_password);
-    let mut kf_guard = consume_keyfile_bytes(keyfile_bytes);
 
     let data = tauri::async_runtime::spawn_blocking({
         let p = validated_path.clone();
@@ -475,6 +700,77 @@ pub async fn unlock_vault(
     .map_err(|e| format!("Errore lettura file .aqp: {e}"))??;
 
     let header = inspect_header(&data).map_err(|e| format!("File .aqp non valido: {e}"))?;
+
+    let mut kf_path_to_remember: Option<Zeroizing<String>> = None;
+    let keyfile_path_opt = keyfile_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let mut kf_guard = if use_remembered_keyfile.unwrap_or(false) {
+        let vault_id = header.vault_id;
+        let bytes = tauri::async_runtime::spawn_blocking(move || {
+            let store = default_mfa_store()?;
+            let remembered = match store.load_keyfile_path(&vault_id) {
+                Ok(p) => p,
+                Err(MfaError::KeyfilePathNotFound) => {
+                    return Err(
+                        "Nessun percorso Keyfile memorizzato per questo vault. Seleziona manualmente il Keyfile."
+                            .to_owned(),
+                    );
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "Impossibile leggere il percorso Keyfile memorizzato (DPAPI): {e}"
+                    ));
+                }
+            };
+            let validated_kf =
+                match validate_local_path(remembered.as_str(), PathPolicy::KeyfileExisting) {
+                    Ok(p) => p,
+                    Err(_) => {
+                        drop(remembered);
+                        return Err(MISSING_REMEMBERED_KEYFILE_ERROR.to_owned());
+                    }
+                };
+            drop(remembered);
+            match read_capped_file(&validated_kf, MAX_KEYFILE_BYTES) {
+                Ok(b) if !b.is_empty() => Ok(b),
+                _ => Err(MISSING_REMEMBERED_KEYFILE_ERROR.to_owned()),
+            }
+        })
+        .await
+        .map_err(|e| format!("Errore task lettura Keyfile memorizzato: {e}"))??;
+        Some(bytes)
+    } else if let Some(raw_kf_path) = keyfile_path_opt {
+        let validated_kf = validate_local_path(&raw_kf_path, PathPolicy::KeyfileExisting)?;
+        if remember_keyfile_path.unwrap_or(false) {
+            // Fail early on unsupported platforms
+            let _ = default_mfa_store()?;
+            kf_path_to_remember = Some(Zeroizing::new(validated_kf.to_string_lossy().into_owned()));
+        }
+        let bytes = tauri::async_runtime::spawn_blocking(move || {
+            read_capped_file(&validated_kf, MAX_KEYFILE_BYTES)
+        })
+        .await
+        .map_err(|e| format!("Errore task lettura Keyfile: {e}"))??;
+        if bytes.is_empty() {
+            pw_guard.zeroize();
+            return Err("Il file Keyfile selezionato è vuoto".to_owned());
+        }
+        Some(bytes)
+    } else {
+        let guard = consume_keyfile_bytes(keyfile_bytes);
+        if let Some(ref kf) = guard {
+            if (kf.len() as u64) > MAX_KEYFILE_BYTES {
+                pw_guard.zeroize();
+                return Err("Keyfile supera il limite massimo consentito (10 MiB)".to_owned());
+            }
+        }
+        guard
+    };
+
     if header.factor_policy_flags.contains(FactorPolicyFlags::KEYFILE) && kf_guard.is_none() {
         pw_guard.zeroize();
         return Err("Questo vault richiede il Keyfile caricato in memoria.".to_owned());
@@ -581,6 +877,16 @@ pub async fn unlock_vault(
         .map_err(|_| UNIFORM_UNLOCK_ERROR.to_owned())?;
     }
 
+    // ADR-004: store remembered keyfile path via DPAPI ONLY AFTER Argon2id + AEAD + MFA unlock succeeded.
+    if let Some(path_to_remember) = kf_path_to_remember {
+        if header.factor_policy_flags.contains(FactorPolicyFlags::KEYFILE) {
+            let store = default_mfa_store()?;
+            store
+                .store_keyfile_path(&header.vault_id, path_to_remember.as_str())
+                .map_err(|e| format!("Errore salvataggio percorso Keyfile protetto (DPAPI): {e}"))?;
+        }
+    }
+
     core.session_epoch = core.session_epoch.wrapping_add(1);
     core.payload_revision = 0;
     core.session = Some(session);
@@ -612,7 +918,7 @@ pub fn get_vault_status(state: State<'_, AppState>) -> Result<VaultStatusDto, St
 
 /// Core testable implementation of `change_master_password` (`CERT-CRIT-01`, `CERT-CRIT-02`).
 #[allow(clippy::too_many_arguments)]
-pub fn change_master_password_core<B: ClipboardBackend, S: MfaSecretStore>(
+pub fn change_master_password_core<B: ClipboardBackend, S: MfaSecretStore + KeyfilePathStore>(
     core: &mut CoreState<B>,
     mfa_store: &S,
     current_master_password: String,
@@ -628,6 +934,7 @@ pub fn change_master_password_core<B: ClipboardBackend, S: MfaSecretStore>(
     let mut new_pw = Zeroizing::new(new_master_password);
     validate_master_password_policy(&new_pw)?;
     let mut new_kf = consume_keyfile_bytes(new_keyfile_bytes);
+    let replaced_keyfile = new_kf.is_some();
     if let Some(ref kf) = new_kf {
         if (kf.len() as u64) > MAX_KEYFILE_BYTES {
             cur_pw.zeroize();
@@ -734,6 +1041,9 @@ pub fn change_master_password_core<B: ClipboardBackend, S: MfaSecretStore>(
     session
         .commit_rekey(staged)
         .map_err(|e| format!("Errore commit cambio Master Password: {e}"))?;
+    if remove_keyfile.unwrap_or(false) || replaced_keyfile {
+        let _ = mfa_store.delete_keyfile_path(&header.vault_id);
+    }
     core.payload_revision = core.payload_revision.wrapping_add(1);
     core.autolock.record_activity(Instant::now());
     Ok(core.status())
@@ -755,6 +1065,7 @@ pub async fn change_master_password(
     let mut new_pw = Zeroizing::new(new_master_password);
     validate_master_password_policy(&new_pw)?;
     let mut new_kf = consume_keyfile_bytes(new_keyfile_bytes);
+    let replaced_keyfile = new_kf.is_some();
     if let Some(ref kf) = new_kf {
         if (kf.len() as u64) > MAX_KEYFILE_BYTES {
             cur_pw.zeroize();
@@ -901,6 +1212,11 @@ pub async fn change_master_password(
     session
         .commit_rekey(staged)
         .map_err(|e| format!("Errore commit cambio Master Password: {e}"))?;
+    if remove_keyfile.unwrap_or(false) || replaced_keyfile {
+        if let Ok(store) = default_mfa_store() {
+            let _ = store.delete_keyfile_path(&vault_id_bytes);
+        }
+    }
     core.payload_revision = core.payload_revision.wrapping_add(1);
     Ok(core.status())
 }
@@ -1053,4 +1369,230 @@ pub async fn generate_keyfile_to_path(target_path: String) -> Result<KeyfileGene
         sha256_hex: digest,
         keyfile_bytes,
     })
+}
+
+/// Core testable implementation of `forget_remembered_keyfile_path` (ADR-004).
+///
+/// Works both when the vault is locked (deriving `vault_id` from the validated `.aqp` header)
+/// and when unlocked (using the active session's `vault_id` when `vault_path` is `None`).
+pub fn forget_remembered_keyfile_path_core<B: ClipboardBackend, S: KeyfilePathStore>(
+    core: &CoreState<B>,
+    keyfile_store: &S,
+    vault_path: Option<&str>,
+) -> Result<(), String> {
+    let path_opt = vault_path.map(str::trim).filter(|s| !s.is_empty());
+    let vault_id = if let Some(raw_path) = path_opt {
+        let validated = validate_local_path(raw_path, PathPolicy::VaultExisting)?;
+        let prefix = read_header_prefix(&validated)?;
+        let header = inspect_header(&prefix).map_err(|e| format!("Header .aqp non valido: {e}"))?;
+        header.vault_id
+    } else {
+        let session = core.session.as_ref().ok_or_else(|| {
+            "Specificare il percorso del vault oppure sbloccare il vault per dimenticare il Keyfile."
+                .to_owned()
+        })?;
+        session
+            .header()
+            .map_err(|e| format!("Errore lettura header vault attivo: {e}"))?
+            .vault_id
+    };
+
+    keyfile_store
+        .delete_keyfile_path(&vault_id)
+        .map_err(|e| format!("Errore rimozione percorso Keyfile protetto (DPAPI): {e}"))
+}
+
+#[tauri::command]
+pub async fn forget_remembered_keyfile_path(
+    state: State<'_, AppState>,
+    vault_path: Option<String>,
+) -> Result<(), String> {
+    let path_opt = vault_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let vault_id = if let Some(raw_path) = path_opt {
+        tauri::async_runtime::spawn_blocking(move || {
+            let validated = validate_local_path(&raw_path, PathPolicy::VaultExisting)?;
+            let prefix = read_header_prefix(&validated)?;
+            let header =
+                inspect_header(&prefix).map_err(|e| format!("Header .aqp non valido: {e}"))?;
+            Ok::<_, String>(header.vault_id)
+        })
+        .await
+        .map_err(|e| format!("Errore task lettura header vault: {e}"))??
+    } else {
+        let core = state.lock_core()?;
+        let session = core.session.as_ref().ok_or_else(|| {
+            "Specificare il percorso del vault oppure sbloccare il vault per dimenticare il Keyfile."
+                .to_owned()
+        })?;
+        session
+            .header()
+            .map_err(|e| format!("Errore lettura header vault attivo: {e}"))?
+            .vault_id
+    };
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let store = default_mfa_store()?;
+        store
+            .delete_keyfile_path(&vault_id)
+            .map_err(|e| format!("Errore rimozione percorso Keyfile protetto (DPAPI): {e}"))
+    })
+    .await
+    .map_err(|e| format!("Errore task rimozione percorso Keyfile: {e}"))?
+}
+
+/// Core testable implementation of `get_remembered_keyfile_path` (ADR-004).
+///
+/// Security invariant: strictly requires an unlocked session (`core.session.is_some()`).
+pub fn get_remembered_keyfile_path_core<B: ClipboardBackend, S: KeyfilePathStore>(
+    core: &CoreState<B>,
+    keyfile_store: &S,
+) -> Result<Option<String>, String> {
+    let session = core
+        .session
+        .as_ref()
+        .ok_or_else(|| "Vault bloccato".to_owned())?;
+    let vault_id = session
+        .header()
+        .map_err(|e| format!("Errore lettura header vault attivo: {e}"))?
+        .vault_id;
+
+    match keyfile_store.load_keyfile_path(&vault_id) {
+        Ok(path) => Ok(Some(path.as_str().to_owned())),
+        Err(MfaError::KeyfilePathNotFound) => Ok(None),
+        Err(e) => Err(format!(
+            "Errore lettura percorso Keyfile protetto (DPAPI): {e}"
+        )),
+    }
+}
+
+#[tauri::command]
+pub async fn get_remembered_keyfile_path(
+    state: State<'_, AppState>,
+) -> Result<Option<String>, String> {
+    let vault_id = {
+        let core = state.lock_core()?;
+        let session = core
+            .session
+            .as_ref()
+            .ok_or_else(|| "Vault bloccato".to_owned())?;
+        session
+            .header()
+            .map_err(|e| format!("Errore lettura header vault attivo: {e}"))?
+            .vault_id
+    };
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let store = default_mfa_store()?;
+        match store.load_keyfile_path(&vault_id) {
+            Ok(path) => Ok(Some(path.as_str().to_owned())),
+            Err(MfaError::KeyfilePathNotFound) => Ok(None),
+            Err(e) => Err(format!(
+                "Errore lettura percorso Keyfile protetto (DPAPI): {e}"
+            )),
+        }
+    })
+    .await
+    .map_err(|e| format!("Errore task lettura percorso Keyfile: {e}"))?
+}
+
+/// Core testable implementation of `set_remembered_keyfile_path` (ADR-004).
+///
+/// Security invariant: strictly requires an unlocked session (`core.session.is_some()`).
+/// Passing `None` (or empty string) removes the remembered keyfile path.
+pub fn set_remembered_keyfile_path_core<B: ClipboardBackend, S: KeyfilePathStore>(
+    core: &CoreState<B>,
+    keyfile_store: &S,
+    keyfile_path: Option<&str>,
+) -> Result<(), String> {
+    let session = core
+        .session
+        .as_ref()
+        .ok_or_else(|| "Vault bloccato".to_owned())?;
+    let header = session
+        .header()
+        .map_err(|e| format!("Errore lettura header vault attivo: {e}"))?;
+    let vault_id = header.vault_id;
+    let has_keyfile_policy = header
+        .factor_policy_flags
+        .contains(FactorPolicyFlags::KEYFILE);
+
+    match keyfile_path.map(str::trim).filter(|s| !s.is_empty()) {
+        None => keyfile_store
+            .delete_keyfile_path(&vault_id)
+            .map_err(|e| format!("Errore rimozione percorso Keyfile protetto (DPAPI): {e}")),
+        Some(raw_path) => {
+            if !has_keyfile_policy {
+                return Err(
+                    "Questo vault non utilizza un Keyfile: impossibile memorizzare un percorso Keyfile"
+                        .to_owned(),
+                );
+            }
+            let validated = validate_local_path(raw_path, PathPolicy::KeyfileExisting)?;
+            let normalized = Zeroizing::new(validated.to_string_lossy().into_owned());
+            keyfile_store
+                .store_keyfile_path(&vault_id, normalized.as_str())
+                .map_err(|e| format!("Errore salvataggio percorso Keyfile protetto (DPAPI): {e}"))
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn set_remembered_keyfile_path(
+    state: State<'_, AppState>,
+    keyfile_path: Option<String>,
+) -> Result<(), String> {
+    let (vault_id, has_keyfile_policy) = {
+        let core = state.lock_core()?;
+        let session = core
+            .session
+            .as_ref()
+            .ok_or_else(|| "Vault bloccato".to_owned())?;
+        let header = session
+            .header()
+            .map_err(|e| format!("Errore lettura header vault attivo: {e}"))?;
+        (
+            header.vault_id,
+            header
+                .factor_policy_flags
+                .contains(FactorPolicyFlags::KEYFILE),
+        )
+    };
+
+    let path_opt = keyfile_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    if path_opt.is_some() && !has_keyfile_policy {
+        return Err(
+            "Questo vault non utilizza un Keyfile: impossibile memorizzare un percorso Keyfile"
+                .to_owned(),
+        );
+    }
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let store = default_mfa_store()?;
+        match path_opt {
+            None => store
+                .delete_keyfile_path(&vault_id)
+                .map_err(|e| format!("Errore rimozione percorso Keyfile protetto (DPAPI): {e}")),
+            Some(raw_path) => {
+                let validated = validate_local_path(&raw_path, PathPolicy::KeyfileExisting)?;
+                let normalized = Zeroizing::new(validated.to_string_lossy().into_owned());
+                store
+                    .store_keyfile_path(&vault_id, normalized.as_str())
+                    .map_err(|e| {
+                        format!("Errore salvataggio percorso Keyfile protetto (DPAPI): {e}")
+                    })
+            }
+        }
+    })
+    .await
+    .map_err(|e| format!("Errore task salvataggio percorso Keyfile: {e}"))?
 }

@@ -39,8 +39,8 @@ pub use recovery::{
 #[cfg(any(test, feature = "test-utils"))]
 pub use store::InMemoryMfaStore;
 pub use store::{
-    credential_target_name, probe_windows_tpm_cng_available, MfaEnrollmentRecord,
-    MfaProtectionLevel, MfaSecretStore,
+    credential_target_name, keyfile_credential_target_name, probe_windows_tpm_cng_available,
+    KeyfilePathStore, MfaEnrollmentRecord, MfaProtectionLevel, MfaSecretStore,
 };
 
 #[cfg(windows)]
@@ -971,5 +971,79 @@ mod tests {
             MfaUnlockGate::commit_mfa_consumption(&store, &mut guard, &vault_id, pending),
             Err(MfaError::VerificationFailed)
         ));
+    }
+
+    #[test]
+    fn adr004_keyfile_path_store_roundtrip_redaction_and_mfa_isolation() {
+        let store = InMemoryMfaStore::new();
+        let vault_id = [0xA4u8; 16];
+        let secret_path = r"E:\USB-Keys\super-secret-vault.keyx";
+
+        // Target names are strictly isolated
+        let mfa_target = credential_target_name(&vault_id);
+        let kf_target = keyfile_credential_target_name(&vault_id);
+        assert!(mfa_target.starts_with("AQPass:MFA:"));
+        assert!(kf_target.starts_with("AQPass:KeyfilePath:"));
+        assert_ne!(mfa_target, kf_target);
+
+        // Initially absent
+        assert!(!store.has_keyfile_path(&vault_id).unwrap());
+        assert!(matches!(
+            store.load_keyfile_path(&vault_id),
+            Err(MfaError::KeyfilePathNotFound)
+        ));
+
+        // Enroll MFA on the same vault_id to prove strict isolation
+        let totp_cfg = TotpConfig::new(
+            OtpSeed::new(b"12345678901234567890".to_vec()).unwrap(),
+            OtpAlgorithm::Sha1,
+            6,
+            30,
+        )
+        .unwrap();
+        let (record, _codes) = MfaEnrollmentRecord::new_enrollment(totp_cfg).unwrap();
+        store.store_enrollment(&vault_id, &record).unwrap();
+
+        // Store keyfile path -> has == true -> load matches -> Debug/Display never leak path
+        store.store_keyfile_path(&vault_id, secret_path).unwrap();
+        assert!(store.has_keyfile_path(&vault_id).unwrap());
+        let loaded = store.load_keyfile_path(&vault_id).unwrap();
+        assert_eq!(loaded.as_str(), secret_path);
+
+        let dbg = format!("{store:?}");
+        let disp = format!("{store}");
+        assert!(!dbg.contains("super-secret-vault.keyx"));
+        assert!(!disp.contains("super-secret-vault.keyx"));
+
+        // Deleting keyfile path does NOT touch MFA enrollment
+        store.delete_keyfile_path(&vault_id).unwrap();
+        assert!(!store.has_keyfile_path(&vault_id).unwrap());
+        assert!(store.load_enrollment(&vault_id).is_ok());
+
+        // Idempotent delete
+        assert!(store.delete_keyfile_path(&vault_id).is_ok());
+
+        // Deleting MFA enrollment does NOT touch keyfile path
+        store.store_keyfile_path(&vault_id, secret_path).unwrap();
+        store.delete_enrollment(&vault_id).unwrap();
+        assert!(store.has_keyfile_path(&vault_id).unwrap());
+        assert_eq!(store.load_keyfile_path(&vault_id).unwrap().as_str(), secret_path);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn adr004_windows_dpapi_keyfile_entropy_isolated_from_mfa() {
+        let vault_id = [0x44u8; 16];
+        let path_bytes = br"C:\Vaults\local-test.keyx";
+        let kf_entropy = crate::store::keyfile_dpapi_entropy_for_vault(&vault_id);
+        let mut mfa_entropy = b"AQPASS-V1-DPAPI-MFA:".to_vec();
+        mfa_entropy.extend_from_slice(&vault_id);
+
+        let protected = dpapi_protect(path_bytes, &kf_entropy).unwrap();
+        let plain = dpapi_unprotect(&protected, &kf_entropy).unwrap();
+        assert_eq!(plain.as_slice(), path_bytes);
+
+        // Unprotecting with MFA entropy MUST fail
+        assert!(dpapi_unprotect(&protected, &mfa_entropy).is_err());
     }
 }
