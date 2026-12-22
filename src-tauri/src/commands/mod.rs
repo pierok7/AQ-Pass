@@ -59,43 +59,60 @@ pub(crate) fn validate_master_password_policy(pw: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn load_backfill_bundle<S: MfaSecretStore + ?Sized>(
+    store: &S,
+    vault_id: &[u8; 16],
+) -> Option<MfaPairingBundle> {
+    store
+        .load_enrollment(vault_id)
+        .ok()
+        .map(|record| MfaPairingBundle {
+            totp_config: record.totp_config.clone(),
+            recovery_code_salt: record.recovery_code_salt,
+            recovery_code_hashes: record.recovery_code_hashes.clone(),
+        })
+}
+
 /// Transparently backfills `mfa_pairing_bundle` for `v1.2.1` vaults with active MFA
 /// when saved from an already-authorized device (`ADR-005`).
-fn maybe_backfill_mfa_pairing_bundle(session: &VaultSession, candidate: &mut VaultPayload) {
+pub(crate) fn maybe_backfill_mfa_pairing_bundle<S: MfaSecretStore + ?Sized>(
+    session: &VaultSession,
+    candidate: &mut VaultPayload,
+    mfa_store: Option<&S>,
+) {
     if candidate.mfa_pairing_bundle.is_some() {
         return;
     }
+    let Some(store) = mfa_store else {
+        return;
+    };
     let Ok(header) = session.header() else {
         return;
     };
     if !header.factor_policy_flags.requires_os_pepper() {
         return;
     }
-    let Ok(store) = default_mfa_store() else {
-        return;
-    };
-    if let Ok(record) = store.load_enrollment(&header.vault_id) {
-        candidate.mfa_pairing_bundle = Some(MfaPairingBundle {
-            totp_config: record.totp_config.clone(),
-            recovery_code_salt: record.recovery_code_salt,
-            recovery_code_hashes: record.recovery_code_hashes.clone(),
-        });
+    if let Some(bundle) = load_backfill_bundle(store, &header.vault_id) {
+        candidate.mfa_pairing_bundle = Some(bundle);
     }
 }
 
-/// Synchronous atomic staging helper for deterministic tests & core functions (`ALT-10`).
+/// Synchronous atomic staging helper with injected `MfaSecretStore` for deterministic tests (`ALT-10`).
 ///
 /// 1. Clones `VaultPayload` from `core.session`.
 /// 2. Applies `mutate(&mut candidate_payload)`.
-/// 3. Seals `candidate_payload` with `seal_payload_preview()` (fresh nonce, without mutating `session`).
-/// 4. Persists sealed bytes atomically to disk via `atomic_write_file`.
-/// 5. Commits `candidate_payload` + `new_nonce` into `core.session` ONLY AFTER disk write succeeds.
-pub(crate) fn stage_and_persist_sync<B, F, R>(
+/// 3. Transparently backfills `mfa_pairing_bundle` if `mfa_store` is provided and eligible.
+/// 4. Seals `candidate_payload` with `seal_payload_preview()` (fresh nonce, without mutating `session`).
+/// 5. Persists sealed bytes atomically to disk via `atomic_write_file`.
+/// 6. Commits `candidate_payload` + `new_nonce` into `core.session` ONLY AFTER disk write succeeds.
+pub(crate) fn stage_and_persist_sync_with_store<B, S, F, R>(
     core: &mut CoreState<B>,
+    mfa_store: Option<&S>,
     mutate: F,
 ) -> Result<R, String>
 where
     B: ClipboardBackend,
+    S: MfaSecretStore + ?Sized,
     F: FnOnce(&mut VaultPayload) -> Result<R, String>,
 {
     let vault_path = core
@@ -111,7 +128,7 @@ where
         .clone_payload()
         .map_err(|e| format!("Errore clonazione payload: {e}"))?;
     let output = mutate(&mut candidate)?;
-    maybe_backfill_mfa_pairing_bundle(session, &mut candidate);
+    maybe_backfill_mfa_pairing_bundle(session, &mut candidate, mfa_store);
     let (new_nonce, sealed) = session
         .seal_payload_preview(&candidate)
         .map_err(|e| format!("Errore cifratura anteprima vault: {e}"))?;
@@ -130,8 +147,22 @@ where
     Ok(output)
 }
 
+/// Synchronous atomic staging helper for deterministic tests & core functions (`ALT-10`).
+pub(crate) fn stage_and_persist_sync<B, F, R>(
+    core: &mut CoreState<B>,
+    mutate: F,
+) -> Result<R, String>
+where
+    B: ClipboardBackend,
+    F: FnOnce(&mut VaultPayload) -> Result<R, String>,
+{
+    let store = default_mfa_store().ok();
+    stage_and_persist_sync_with_store(core, store.as_ref(), mutate)
+}
+
 /// Async non-blocking atomic staging helper (`ALT-10`, `CERT-ALT-08`):
 /// - Serializes concurrent vault writes via `state.io_write_lock`
+/// - Pre-reads any legacy `mfa_pairing_bundle` backfill from DPAPI outside `state.lock_core()`
 /// - Captures `session_epoch` and `payload_revision` alongside payload staging under lock
 /// - Releases the `Mutex` and performs `atomic_write_file` on `spawn_blocking`
 /// - Re-acquires lock and commits `candidate_payload` ONLY if disk write succeeded and neither
@@ -141,6 +172,34 @@ where
     F: FnOnce(&mut VaultPayload) -> Result<R, String>,
 {
     let _io_guard = state.io_write_lock.lock().await;
+
+    let backfill_vault_id: Option<[u8; 16]> = {
+        let core = state.lock_core()?;
+        let session = core
+            .session
+            .as_ref()
+            .ok_or_else(|| "Vault bloccato".to_owned())?;
+        match (session.header(), session.has_mfa_pairing_bundle()) {
+            (Ok(header), Ok(false)) if header.factor_policy_flags.requires_os_pepper() => {
+                Some(header.vault_id)
+            }
+            _ => None,
+        }
+    };
+
+    let preloaded_backfill: Option<([u8; 16], MfaPairingBundle)> =
+        if let Some(vid) = backfill_vault_id {
+            tauri::async_runtime::spawn_blocking(move || {
+                default_mfa_store()
+                    .ok()
+                    .and_then(|store| load_backfill_bundle(&store, &vid).map(|b| (vid, b)))
+            })
+            .await
+            .ok()
+            .flatten()
+        } else {
+            None
+        };
 
     let (
         vault_path,
@@ -180,7 +239,16 @@ where
             .clone_payload()
             .map_err(|e| format!("Errore clonazione payload: {e}"))?;
         let output = mutate(&mut candidate)?;
-        maybe_backfill_mfa_pairing_bundle(session, &mut candidate);
+        if candidate.mfa_pairing_bundle.is_none() {
+            if let Some((expected_vid, bundle)) = preloaded_backfill {
+                if session
+                    .header()
+                    .is_ok_and(|h| h.factor_policy_flags.requires_os_pepper() && h.vault_id == expected_vid)
+                {
+                    candidate.mfa_pairing_bundle = Some(bundle);
+                }
+            }
+        }
         let (new_nonce, sealed) = session
             .seal_payload_preview(&candidate)
             .map_err(|e| format!("Errore cifratura anteprima vault: {e}"))?;

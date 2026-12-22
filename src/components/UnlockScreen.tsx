@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../api/tauri';
 import logoDark from '../assets/logo-dark.svg';
 import logoLight from '../assets/logo-light.svg';
@@ -122,17 +122,28 @@ export const UnlockScreen: React.FC<UnlockScreenProps> = ({
     useState<MfaEnrollmentConfirmResponse | null>(null);
   const [busy, setBusy] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
+  const lastInspectedPathRef = useRef<string | null>(null);
+  const authorizeTouchedRef = useRef<boolean>(false);
 
   const inspectPolicy = useCallback(async (path: string) => {
     const trimmed = path.trim();
     if (!trimmed) {
+      lastInspectedPathRef.current = null;
+      authorizeTouchedRef.current = false;
       setPolicy(null);
       return;
     }
     try {
       const summary = await api.inspectVaultPolicy(trimmed);
+      const pathChanged = lastInspectedPathRef.current !== trimmed;
+      lastInspectedPathRef.current = trimmed;
       setPolicy(summary);
-      setAuthorizeThisDevice(Boolean(summary.requires_totp && !summary.has_local_mfa_enrollment));
+      if (pathChanged) {
+        authorizeTouchedRef.current = false;
+      }
+      if (pathChanged || !authorizeTouchedRef.current) {
+        setAuthorizeThisDevice(Boolean(summary.requires_totp && !summary.has_local_mfa_enrollment));
+      }
       setOverrideRememberedKeyfile(false);
       setPickedKeyfilePath(null);
       setRememberKeyfilePath(false);
@@ -148,11 +159,9 @@ export const UnlockScreen: React.FC<UnlockScreenProps> = ({
     const targetPath = initialVaultPath || readRememberedVaultPath();
     if (targetPath) {
       setVaultPath(targetPath);
-      if (mode === 'open' || mode === 'recover') {
-        void inspectPolicy(targetPath);
-      }
+      void inspectPolicy(targetPath);
     }
-  }, [initialVaultPath, inspectPolicy, mode]);
+  }, [initialVaultPath, inspectPolicy]);
 
   const handleToggleRememberPath = (checked: boolean) => {
     setRememberVaultPath(checked);
@@ -168,6 +177,9 @@ export const UnlockScreen: React.FC<UnlockScreenProps> = ({
     setRememberVaultPath(false);
     setVaultPath('');
     setPolicy(null);
+    lastInspectedPathRef.current = null;
+    authorizeTouchedRef.current = false;
+    setAuthorizeThisDevice(false);
   };
 
   const switchMode = (next: UnlockMode) => {
@@ -187,14 +199,22 @@ export const UnlockScreen: React.FC<UnlockScreenProps> = ({
     setPendingCreateTotpCode('');
     keyfile.clear();
     if (next === 'create') {
+      lastInspectedPathRef.current = null;
+      authorizeTouchedRef.current = false;
       setPolicy(null);
       setAuthorizeThisDevice(false);
     } else if (vaultPath.trim()) {
-      setAuthorizeThisDevice(
-        next === 'recover' && Boolean(policy?.requires_totp && !policy?.has_local_mfa_enrollment),
-      );
-      void inspectPolicy(vaultPath);
+      const trimmed = vaultPath.trim();
+      if (lastInspectedPathRef.current !== trimmed || !policy) {
+        void inspectPolicy(trimmed);
+      } else if (!authorizeTouchedRef.current) {
+        setAuthorizeThisDevice(
+          next === 'recover' && Boolean(policy.requires_totp && !policy.has_local_mfa_enrollment),
+        );
+      }
     } else {
+      lastInspectedPathRef.current = null;
+      authorizeTouchedRef.current = false;
       setAuthorizeThisDevice(false);
     }
   };
@@ -1031,7 +1051,10 @@ export const UnlockScreen: React.FC<UnlockScreenProps> = ({
                         id="authorize-this-device"
                         type="checkbox"
                         checked={authorizeThisDevice}
-                        onChange={(e) => setAuthorizeThisDevice(e.target.checked)}
+                        onChange={(e) => {
+                          authorizeTouchedRef.current = true;
+                          setAuthorizeThisDevice(e.target.checked);
+                        }}
                         disabled={busy}
                       />
                       <span>Autorizza questo PC (Multi-Device Pairing)</span>

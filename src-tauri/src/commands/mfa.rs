@@ -196,7 +196,7 @@ pub(crate) fn verify_current_session_factors<B: ClipboardBackend, S: MfaSecretSt
     Ok((resolved_pepper, pending_consumption))
 }
 
-fn build_pending_mfa_bundle(
+pub(crate) fn build_pending_mfa_bundle(
     label: String,
     protection_level: MfaProtectionLevel,
 ) -> Result<
@@ -1601,6 +1601,11 @@ pub async fn sync_mfa_pairing_bundle(state: State<'_, AppState>) -> Result<Vault
     .map_err(|e| format!("Errore task sync_mfa_pairing_bundle: {e}"))??;
 
     stage_and_persist_async(&state, move |payload| {
+        if payload.vault_id.as_bytes() != &vault_id {
+            return Err(
+                "Vault attivo cambiato durante la sincronizzazione del pairing MFA".to_owned(),
+            );
+        }
         payload.mfa_pairing_bundle = Some(bundle);
         Ok(())
     })

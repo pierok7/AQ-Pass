@@ -1443,13 +1443,147 @@ describe('AQ-Pass v1.2.2 Desktop UI (KeePass 2027 + CSP Strict)', () => {
     expect(within(modal).getByText('Multi-Device Pairing: Attivo')).toBeInTheDocument();
 
     // Unpair local PC only
-    fireEvent.click(
-      within(modal).getByRole('button', { name: /Rimuovi autorizzazione da questo PC/i }),
-    );
+    const unpairBtn = within(modal).getByRole('button', {
+      name: /Rimuovi autorizzazione da questo PC/i,
+    });
+    fireEvent.click(unpairBtn);
     await waitFor(() => {
       expect(invokeMock).toHaveBeenCalledWith('unpair_local_device_mfa', { vaultPath: null });
     });
     expect(confirmSpy).toHaveBeenCalled();
+
+    // After unpairLocalDeviceMfa: mfa_protection_level is null -> badge must NOT say "Solo Password"
+    // and local unpair button must be disabled
+    const protectionPill = await within(modal).findByText(
+      /Protezione MFA: PC non autorizzato \(solo sessione ERK\)/i,
+    );
+    expect(protectionPill).toBeInTheDocument();
+    expect(protectionPill).toHaveClass('pill-warn');
+    expect(within(modal).queryByText(/Solo Password/i)).not.toBeInTheDocument();
+    expect(unpairBtn).toBeDisabled();
+
     confirmSpy.mockRestore();
+  });
+
+  it('16. Audit #1 MED-01 & BAS-04: sessione ERK non associata (mfa_protection_level=null) disabilita pairing/unpair + UnlockScreen non duplica inspectPolicy né sovrascrive authorizeThisDevice', async () => {
+    openDialogMock.mockResolvedValueOnce('C:\\OneDrive\\Vaults\\legacy-erk-unpaired.aqp');
+    let inspectCalls = 0;
+
+    const unpairedErkStatus = makeStatus({
+      unlocked: true,
+      vault_id: 'v-erk-unpaired',
+      vault_path: 'C:\\OneDrive\\Vaults\\legacy-erk-unpaired.aqp',
+      has_totp_policy: true,
+      has_erk_recovery: true,
+      has_mfa_pairing_bundle: false,
+      device_paired: false,
+      mfa_protection_level: null,
+      entry_count: SAMPLE_ENTRIES.length,
+      folder_count: SAMPLE_FOLDERS.length,
+    });
+
+    let currentStatus = makeStatus({ unlocked: false });
+
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'get_vault_status') return currentStatus;
+      if (cmd === 'inspect_vault_policy') {
+        inspectCalls += 1;
+        return {
+          vault_id: 'v-erk-unpaired',
+          format_version: 2,
+          requires_keyfile: false,
+          requires_totp: true,
+          has_local_mfa_enrollment: false,
+          requires_fido2: false,
+          has_erk_recovery: true,
+          memory_kib: 65536,
+          iterations: 3,
+          parallelism: 2,
+          has_remembered_keyfile: false,
+        };
+      }
+      if (cmd === 'recover_vault_with_erk') {
+        currentStatus = unpairedErkStatus;
+        return currentStatus;
+      }
+      if (cmd === 'list_folders') return SAMPLE_FOLDERS;
+      if (cmd === 'list_entries_metadata') return SAMPLE_ENTRIES;
+      if (cmd === 'get_live_totp_codes') return [];
+      if (cmd === 'check_autolock') {
+        return { locked: false, reason: null, clipboard_cleared: false, clipboard_clear_failed: false };
+      }
+      return null;
+    });
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Sfoglia...' }));
+    expect(await screen.findByText('PC non ancora autorizzato')).toBeInTheDocument();
+    expect(inspectCalls).toBe(1);
+
+    // Switch to ERK recovery mode -> must NOT trigger duplicate inspect_vault_policy
+    fireEvent.click(screen.getByRole('button', { name: /Associa questo PC con ERK/i }));
+    const pairCheckbox = (await screen.findByLabelText(
+      /Autorizza questo PC \(Multi-Device Pairing\)/i,
+    )) as HTMLInputElement;
+    expect(pairCheckbox.checked).toBe(true);
+    expect(inspectCalls).toBe(1);
+
+    // User manually unchecks authorizeThisDevice, blurs vault path & switches mode back and forth -> choice MUST persist
+    fireEvent.click(pairCheckbox);
+    expect(pairCheckbox.checked).toBe(false);
+    const pathInput = screen.getByLabelText(/File Vault locale \(\.aqp\)/i);
+    fireEvent.blur(pathInput);
+    await waitFor(() => expect(inspectCalls).toBe(2));
+    expect(pairCheckbox.checked).toBe(false);
+
+    fireEvent.click(screen.getByRole('tab', { name: 'Apri Vault' }));
+    fireEvent.click(screen.getByRole('tab', { name: /Ripristino Emergenza \(ERK\)/i }));
+    const pairCheckboxAfterSwitch = screen.getByLabelText(
+      /Autorizza questo PC \(Multi-Device Pairing\)/i,
+    ) as HTMLInputElement;
+    expect(pairCheckboxAfterSwitch.checked).toBe(false);
+    expect(inspectCalls).toBe(2);
+
+    // Unlock via ERK without pairing
+    fireEvent.change(screen.getByLabelText(/Master Password/i), {
+      target: { value: 'LegacyErkMaster!2026' },
+    });
+    fireEvent.change(screen.getByLabelText(/Emergency Recovery Key/i), {
+      target: { value: 'AQ-ERK-v1-UNPAIRED-KEY' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Ripristina e Sblocca con ERK/i }));
+
+    expect(
+      await screen.findByText(/Sblocco di emergenza riuscito in sola sessione ERK/i),
+    ).toBeInTheDocument();
+
+    // Dashboard topbar pill must NOT display "Solo Password"
+    const topbarPill = screen.getByText(/MFA: PC non autorizzato \(solo sessione ERK\)/i);
+    expect(topbarPill).toBeInTheDocument();
+    expect(topbarPill).toHaveClass('pill-warn');
+
+    // Open Security & MFA modal -> both Multi-Device buttons must be disabled
+    fireEvent.click(screen.getByRole('button', { name: /Sicurezza & MFA/i }));
+    const modal = screen.getByRole('dialog', { name: /Sicurezza Vault e MFA/i });
+    const modalPill = within(modal).getByText(
+      /Protezione MFA: PC non autorizzato \(solo sessione ERK\)/i,
+    );
+    expect(modalPill).toBeInTheDocument();
+    expect(modalPill).toHaveClass('pill-warn');
+    expect(within(modal).queryByText(/Solo Password/i)).not.toBeInTheDocument();
+
+    const prepareBtn = within(modal).getByRole('button', {
+      name: /Prepara vault v1\.2\.1 per Multi-Device/i,
+    });
+    const unpairBtn = within(modal).getByRole('button', {
+      name: /Rimuovi autorizzazione da questo PC/i,
+    });
+    expect(prepareBtn).toBeDisabled();
+    expect(unpairBtn).toBeDisabled();
+
+    fireEvent.click(prepareBtn);
+    fireEvent.click(unpairBtn);
+    expect(invokeMock).not.toHaveBeenCalledWith('sync_mfa_pairing_bundle');
+    expect(invokeMock).not.toHaveBeenCalledWith('unpair_local_device_mfa', expect.anything());
   });
 });

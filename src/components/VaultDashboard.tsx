@@ -641,9 +641,14 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
             className="brand-logo"
           />
           <span className="offline-badge">100% Offline</span>
-          <span className="pill" title="Livello protezione reale dello store MFA">
+          <span
+            className={`pill ${
+              status.has_totp_policy && status.mfa_protection_level === null ? 'pill-warn' : ''
+            }`}
+            title="Livello protezione reale dello store MFA"
+          >
             {status.has_totp_policy
-              ? `MFA: ${formatProtectionBadge(status.mfa_protection_level)}`
+              ? `MFA: ${formatProtectionBadge(status.mfa_protection_level, status.has_totp_policy)}`
               : 'MFA: Disattivata'}
           </span>
         </div>

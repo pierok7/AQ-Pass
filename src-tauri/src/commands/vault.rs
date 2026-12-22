@@ -1234,6 +1234,33 @@ pub async fn change_master_password(
     Ok(core.status())
 }
 
+fn pair_local_device_from_erk_session<S: MfaSecretStore>(
+    session: &VaultSession,
+    vault_id: &[u8; 16],
+    pepper: &Zeroizing<[u8; 32]>,
+    mfa_store: &S,
+) -> Result<(bool, Option<MfaProtectionLevel>), String> {
+    if let Ok(Some(mut bundle)) = session.mfa_pairing_bundle() {
+        let protection_level = active_store_protection_level();
+        let record = MfaEnrollmentRecord {
+            os_mfa_pepper: pepper.clone(),
+            totp_config: bundle.totp_config.clone(),
+            recovery_code_salt: bundle.recovery_code_salt,
+            recovery_code_hashes: bundle.recovery_code_hashes.clone(),
+            failed_attempts: 0,
+            locked_until_unix: None,
+            last_totp_step: None,
+            protection_level,
+        };
+        bundle.zeroize();
+        mfa_store
+            .store_enrollment(vault_id, &record)
+            .map_err(|e| format!("Errore salvataggio pairing MFA locale (DPAPI): {e}"))?;
+        return Ok((true, Some(protection_level)));
+    }
+    Ok((false, None))
+}
+
 /// Core testable implementation of `recover_vault_with_erk` with optional
 /// ADR-005 Multi-Device Pairing (`authorize_this_device`).
 pub fn recover_vault_with_erk_with_store_core<B: ClipboardBackend, S: MfaSecretStore>(
@@ -1281,31 +1308,12 @@ pub fn recover_vault_with_erk_with_store_core<B: ClipboardBackend, S: MfaSecretS
         .map_err(|_| UNIFORM_UNLOCK_ERROR.to_owned())?;
     drop(factors);
 
-    let mut device_paired = false;
-    let mut paired_protection_level: Option<MfaProtectionLevel> = None;
-    if authorize_this_device {
-        if let Some(store) = mfa_store {
-            if let Ok(Some(mut bundle)) = session.mfa_pairing_bundle() {
-                let protection_level = active_store_protection_level();
-                let record = MfaEnrollmentRecord {
-                    os_mfa_pepper: pepper.clone(),
-                    totp_config: bundle.totp_config.clone(),
-                    recovery_code_salt: bundle.recovery_code_salt,
-                    recovery_code_hashes: bundle.recovery_code_hashes.clone(),
-                    failed_attempts: 0,
-                    locked_until_unix: None,
-                    last_totp_step: None,
-                    protection_level,
-                };
-                bundle.zeroize();
-                store
-                    .store_enrollment(&header.vault_id, &record)
-                    .map_err(|e| format!("Errore salvataggio pairing MFA locale (DPAPI): {e}"))?;
-                device_paired = true;
-                paired_protection_level = Some(protection_level);
-            }
+    let (device_paired, paired_protection_level) = match (authorize_this_device, mfa_store) {
+        (true, Some(store)) => {
+            pair_local_device_from_erk_session(&session, &header.vault_id, &pepper, store)?
         }
-    }
+        _ => (false, None),
+    };
 
     core.session_epoch = core.session_epoch.wrapping_add(1);
     core.payload_revision = 0;
@@ -1392,32 +1400,24 @@ pub async fn recover_vault_with_erk(
                 .map_err(|_| UNIFORM_UNLOCK_ERROR.to_owned())?;
             drop(factors);
 
-            let mut device_paired = false;
-            let mut paired_protection_level: Option<MfaProtectionLevel> = None;
-            if do_pair {
-                if let Ok(Some(mut bundle)) = session.mfa_pairing_bundle() {
-                    let store = default_mfa_store()?;
-                    let protection_level = active_store_protection_level();
-                    let record = MfaEnrollmentRecord {
-                        os_mfa_pepper: pepper.clone(),
-                        totp_config: bundle.totp_config.clone(),
-                        recovery_code_salt: bundle.recovery_code_salt,
-                        recovery_code_hashes: bundle.recovery_code_hashes.clone(),
-                        failed_attempts: 0,
-                        locked_until_unix: None,
-                        last_totp_step: None,
-                        protection_level,
-                    };
-                    bundle.zeroize();
-                    store
-                        .store_enrollment(&header.vault_id, &record)
-                        .map_err(|e| {
-                            format!("Errore salvataggio pairing MFA locale (DPAPI): {e}")
-                        })?;
-                    device_paired = true;
-                    paired_protection_level = Some(protection_level);
+            let (device_paired, paired_protection_level) = if do_pair {
+                match default_mfa_store() {
+                    Ok(store) => pair_local_device_from_erk_session(
+                        &session,
+                        &header.vault_id,
+                        &pepper,
+                        &store,
+                    )?,
+                    Err(e) => {
+                        if session.mfa_pairing_bundle().ok().flatten().is_some() {
+                            return Err(e);
+                        }
+                        (false, None)
+                    }
                 }
-            }
+            } else {
+                (false, None)
+            };
 
             Ok::<_, String>((session, device_paired, paired_protection_level))
         })

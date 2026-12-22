@@ -15,7 +15,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Secondary PCs store their local `MfaEnrollmentRecord` inside their own Windows DPAPI (`AQPass:MFA:<vault_id_hex>`) **read-only with respect to the `.aqp` file** (no OneDrive sync conflicts, PC 1 remains valid, and anti single-file bypass is preserved).
   - Added `sync_mfa_pairing_bundle` (*"Prepara vault v1.2.1 per Multi-Device"* in `SecurityMfaModal` + automatic backfill on save) and `unpair_local_device_mfa` (*"Rimuovi autorizzazione da questo PC"*) to manage multi-device authorization without touching the shared `.aqp` or other PCs.
 - **Documentation & Tests:**
-  - Updated `GUIDA-UTENTE.md`, `README.md`, and `RELEASE-NOTES-v1.2.2.md` with step-by-step Multi-Device Pairing (2+ PC + OneDrive + `AQ-ERK-v1`), `v1.2.1` backfill instructions, and per-device recovery code / anti-replay semantics.
+  - Updated `GUIDA-UTENTE.md` and `README.md` with step-by-step Multi-Device Pairing (2+ PC + OneDrive + `AQ-ERK-v1`), `v1.2.1` backfill instructions, and per-device recovery code / anti-replay semantics.
   - Added deterministic Rust multi-device integration tests and Vitest UI tests in `src/App.test.tsx`.
 
 ---

@@ -172,16 +172,17 @@ mod integration_tests {
     use uuid::Uuid;
 
     use crate::commands::{
-        change_master_password_core, confirm_mfa_enrollment_core, create_vault_core,
-        create_vault_with_options_core, disable_vault_mfa_core,
+        change_master_password_core, confirm_mfa_enrollment_core, confirm_mfa_rotation_core,
+        create_vault_core, create_vault_with_options_core, disable_vault_mfa_core,
         forget_remembered_keyfile_path_core, get_remembered_keyfile_path_core,
         inspect_vault_policy_core, inspect_vault_policy_with_store, recover_vault_with_erk_core,
         recover_vault_with_erk_with_store_core, reveal_entry_secret_core, save_entry_core,
-        set_remembered_keyfile_path_core, sync_mfa_pairing_bundle_core,
-        unpair_local_device_mfa_core, unlock_vault_core, unlock_vault_with_keyfile_options_core,
+        set_remembered_keyfile_path_core, stage_and_persist_sync_with_store,
+        sync_mfa_pairing_bundle_core, unpair_local_device_mfa_core, unlock_vault_core,
+        unlock_vault_with_keyfile_options_core,
     };
     use crate::dto::{CustomFieldDto, SaveEntryInput};
-    use crate::state::{lock_core_or_poison_lock, CoreState};
+    use crate::state::{lock_core_or_poison_lock, CoreState, PendingMfaEnrollment};
 
     fn now_unix_test() -> u64 {
         SystemTime::now()
@@ -1664,12 +1665,157 @@ mod integration_tests {
         // 5. unpair_local_device_mfa removes ONLY store_pc2, leaving .aqp and store_pc1 intact
         let sha_before_unpair = aq_backup::sha256_hex(&fs::read(&vault_path).unwrap());
         let unpaired = unpair_local_device_mfa_core(&mut pc2, &store_pc2, None).unwrap();
+        assert!(unpaired.unlocked);
+        assert!(unpaired.has_totp_policy);
+        assert!(unpaired.has_mfa_pairing_bundle);
+        assert!(unpaired.mfa_protection_level.is_none());
         assert!(!unpaired.device_paired);
         assert!(store_pc2.load_enrollment(&vault_id).is_err());
         assert!(store_pc1.load_enrollment(&vault_id).is_ok());
         assert_eq!(
             sha_before_unpair,
             aq_backup::sha256_hex(&fs::read(&vault_path).unwrap())
+        );
+    }
+
+    #[test]
+    fn adr005_unpair_locked_transparent_backfill_and_disable_rotate_bundle_state() {
+        let tmp = TempTestDir::new("adr005_medio3");
+        let vault_path = tmp.path().join("medio3.aqp");
+        let vault_str = vault_path.to_string_lossy().into_owned();
+
+        let store_pc1 = InMemoryMfaStore::new();
+        let store_pc2 = InMemoryMfaStore::new();
+        let mut pc1 = CoreState::new(InMemoryClipboardBackend::new());
+        let mut pc2 = CoreState::new(InMemoryClipboardBackend::new());
+
+        // Create MFA vault on PC 1
+        let created = create_vault_core(
+            &mut pc1,
+            &store_pc1,
+            &vault_str,
+            "Medio3TestPass!2026".to_owned(),
+            None,
+            true,
+            KdfParams::for_testing(),
+        )
+        .unwrap();
+        let totp_cfg = aq_mfa::OtpAuthUri::parse(created.otpauth_uri.as_deref().unwrap())
+            .unwrap()
+            .to_totp_config()
+            .unwrap();
+        let confirm_code = totp_code(&totp_cfg, now_unix_test()).unwrap();
+        let confirmed = confirm_mfa_enrollment_core(
+            &mut pc1,
+            &store_pc1,
+            confirm_code,
+            "Medio3TestPass!2026".to_owned(),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(confirmed.status.has_mfa_pairing_bundle);
+        let erk = confirmed.emergency_recovery_key.clone();
+        let vault_id: [u8; 16] = Uuid::parse_str(&created.vault_id).unwrap().into_bytes();
+
+        // Pair PC 2 via ERK, then lock PC 2 and test unpair_local_device_mfa_core while LOCKED
+        let paired_pc2 = recover_vault_with_erk_with_store_core(
+            &mut pc2,
+            Some(&store_pc2),
+            &vault_str,
+            "Medio3TestPass!2026".to_owned(),
+            None,
+            erk.clone(),
+            true,
+        )
+        .unwrap();
+        assert!(paired_pc2.device_paired);
+        assert!(store_pc2.load_enrollment(&vault_id).is_ok());
+        pc2.lock_now(LockReason::Manual);
+
+        let sha_before_locked_unpair = aq_backup::sha256_hex(&fs::read(&vault_path).unwrap());
+        let locked_unpaired =
+            unpair_local_device_mfa_core(&mut pc2, &store_pc2, Some(&vault_str)).unwrap();
+        assert!(!locked_unpaired.unlocked);
+        assert!(locked_unpaired.mfa_protection_level.is_none());
+        assert!(!locked_unpaired.device_paired);
+        assert!(store_pc2.load_enrollment(&vault_id).is_err());
+        assert!(store_pc1.load_enrollment(&vault_id).is_ok());
+        assert_eq!(
+            sha_before_locked_unpair,
+            aq_backup::sha256_hex(&fs::read(&vault_path).unwrap())
+        );
+
+        // Strip mfa_pairing_bundle to simulate v1.2.1 payload, then test transparent backfill in stage_and_persist_sync_with_store
+        {
+            let session = pc1.session.as_mut().unwrap();
+            let mut payload = session.clone_payload().unwrap();
+            payload.mfa_pairing_bundle = None;
+            let (nonce, sealed) = session.seal_payload_preview(&payload).unwrap();
+            aq_backup::atomic_write_file(&vault_path, &sealed).unwrap();
+            session.commit_payload(payload, nonce).unwrap();
+        }
+        assert!(!pc1.status().has_mfa_pairing_bundle);
+
+        stage_and_persist_sync_with_store(&mut pc1, Some(&store_pc1), |_payload| Ok(())).unwrap();
+        assert!(
+            pc1.status().has_mfa_pairing_bundle,
+            "stage_and_persist_sync_with_store deve eseguire backfill trasparente di mfa_pairing_bundle"
+        );
+
+        // Rotate MFA and verify has_mfa_pairing_bundle stays true and matches new TOTP config
+        let (rot_record, rot_recovery_codes, _uri, _qr, _secret) =
+            crate::commands::mfa::build_pending_mfa_bundle(
+                "AQ-Pass:Rotated".to_owned(),
+                crate::commands::active_store_protection_level(),
+            )
+            .unwrap();
+        let rot_totp_cfg = rot_record.totp_config.clone();
+        pc1.pending_mfa_rotation = Some(PendingMfaEnrollment {
+            vault_id,
+            record: rot_record,
+            recovery_codes: rot_recovery_codes,
+            created_at: std::time::Instant::now(),
+        });
+        let old_code = totp_code(&totp_cfg, now_unix_test() + 30).unwrap();
+        let new_code = totp_code(&rot_totp_cfg, now_unix_test()).unwrap();
+        let rotated = confirm_mfa_rotation_core(
+            &mut pc1,
+            &store_pc1,
+            new_code,
+            "Medio3TestPass!2026".to_owned(),
+            None,
+            Some(old_code),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(
+            rotated.status.has_mfa_pairing_bundle,
+            "confirm_mfa_rotation_core deve mantenere/aggiornare mfa_pairing_bundle"
+        );
+        let stored_after_rot = store_pc1.load_enrollment(&vault_id).unwrap();
+        assert_eq!(
+            totp_code(&stored_after_rot.totp_config, now_unix_test() + 90).unwrap(),
+            totp_code(&rot_totp_cfg, now_unix_test() + 90).unwrap()
+        );
+
+        // Disable MFA and verify has_mfa_pairing_bundle becomes false
+        let disable_code = totp_code(&rot_totp_cfg, now_unix_test() + 30).unwrap();
+        let disabled = disable_vault_mfa_core(
+            &mut pc1,
+            &store_pc1,
+            "Medio3TestPass!2026".to_owned(),
+            None,
+            Some(disable_code),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(!disabled.has_totp_policy);
+        assert!(
+            !disabled.has_mfa_pairing_bundle,
+            "disable_vault_mfa_core deve azzerare mfa_pairing_bundle"
         );
     }
 }

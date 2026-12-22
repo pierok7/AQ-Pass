@@ -398,9 +398,11 @@ impl VaultPayload {
         }
     }
     /// Returns `true` if this payload uses any Schema v2-only fields
-    /// (`ChromeProfile` namespace, entry MFA recovery codes, or non-default used-code policy).
+    /// (`ChromeProfile` namespace, entry MFA recovery codes, non-default used-code policy,
+    /// or `mfa_pairing_bundle`).
     pub fn has_v2_fields(&self) -> bool {
         self.recovery_code_used_policy != RecoveryCodeUsedPolicy::default()
+            || self.mfa_pairing_bundle.is_some()
             || self.entries.iter().any(|e| {
                 !matches!(e.source_namespace, EntrySource::Primary)
                     || !e.mfa_recovery_codes.is_empty()

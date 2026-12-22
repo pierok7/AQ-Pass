@@ -16,9 +16,13 @@ interface SecurityMfaModalProps {
   onClose: () => void;
 }
 
-export function formatProtectionBadge(level: string | null | undefined): string {
+export function formatProtectionBadge(
+  level: string | null | undefined,
+  hasTotpPolicy = false,
+): string {
   if (level === 'tpm_cng') return 'TPM/CNG';
   if (level === 'dpapi_user') return 'DPAPI Utente';
+  if (hasTotpPolicy) return 'PC non autorizzato (solo sessione ERK)';
   return 'Solo Password';
 }
 
@@ -364,8 +368,13 @@ export const SecurityMfaModal: React.FC<SecurityMfaModalProps> = ({
           <div>
             <h2>Sicurezza Vault &amp; MFA</h2>
             <div className="policy-strip">
-              <span className="pill">
-                Protezione MFA: {formatProtectionBadge(status.mfa_protection_level)}
+              <span
+                className={`pill ${
+                  status.has_totp_policy && status.mfa_protection_level === null ? 'pill-warn' : ''
+                }`}
+              >
+                Protezione MFA:{' '}
+                {formatProtectionBadge(status.mfa_protection_level, status.has_totp_policy)}
               </span>
               {status.has_totp_policy && <span className="pill pill-ok">MFA Attiva</span>}
               {status.has_erk_recovery && <span className="pill pill-accent">ERK v2 Attiva</span>}
@@ -906,9 +915,11 @@ export const SecurityMfaModal: React.FC<SecurityMfaModalProps> = ({
                     </span>
                   </div>
                   <p className="muted-text">
-                    {status.has_mfa_pairing_bundle
-                      ? 'Questo vault contiene il bundle cifrato per associare altri PC tramite AQ-ERK-v1 senza modificare il file .aqp su OneDrive.'
-                      : 'Questo vault v1.2.1 non contiene ancora il bundle Multi-Device. Preparalo da questo PC autorizzato per poter associare altri PC con AQ-ERK-v1.'}
+                    {status.mfa_protection_level === null
+                      ? 'Questo PC non è autorizzato localmente (sessione ERK o autorizzazione già rimossa): senza record DPAPI locale non è possibile preparare il bundle Multi-Device né rimuovere l\u2019autorizzazione locale.'
+                      : status.has_mfa_pairing_bundle
+                        ? 'Questo vault contiene il bundle cifrato per associare altri PC tramite AQ-ERK-v1 senza modificare il file .aqp su OneDrive.'
+                        : 'Questo vault v1.2.1 non contiene ancora il bundle Multi-Device. Preparalo da questo PC autorizzato per poter associare altri PC con AQ-ERK-v1.'}
                   </p>
                   <div className="actions-row">
                     {!status.has_mfa_pairing_bundle && (
@@ -916,7 +927,7 @@ export const SecurityMfaModal: React.FC<SecurityMfaModalProps> = ({
                         type="button"
                         className="btn btn-secondary"
                         onClick={() => void handleSyncPairingBundle()}
-                        disabled={busy}
+                        disabled={busy || status.mfa_protection_level === null}
                       >
                         Prepara vault v1.2.1 per Multi-Device
                       </button>
@@ -925,7 +936,7 @@ export const SecurityMfaModal: React.FC<SecurityMfaModalProps> = ({
                       type="button"
                       className="btn btn-ghost"
                       onClick={() => void handleUnpairLocalDevice()}
-                      disabled={busy}
+                      disabled={busy || status.mfa_protection_level === null}
                     >
                       Rimuovi autorizzazione da questo PC
                     </button>
