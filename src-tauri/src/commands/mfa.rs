@@ -26,18 +26,21 @@ use aq_mfa::{
     DEFAULT_TOTP_SKEW_STEPS,
 };
 use aq_platform::{ClipboardBackend, DEFAULT_CLIPBOARD_CLEAR_SECS};
-use aq_vault::VaultHeader;
+use aq_vault::{inspect_header, MfaPairingBundle, VaultHeader};
 use tauri::State;
 use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::commands::{consume_keyfile_bytes, current_unix_secs};
+use crate::commands::{
+    consume_keyfile_bytes, current_unix_secs, stage_and_persist_async, stage_and_persist_sync,
+};
 use crate::dto::{
     CopyResult, DecodedQrTotpDto, LiveTotpCodeDto, MfaEnrollmentBeginResponse,
     MfaEnrollmentConfirmResponse, VaultStatusDto,
 };
 use crate::path_guard::{
-    read_capped_file, validate_local_path, PathPolicy, MAX_KEYFILE_BYTES, MAX_QR_IMAGE_BYTES,
+    read_capped_file, read_header_prefix, validate_local_path, PathPolicy, MAX_KEYFILE_BYTES,
+    MAX_QR_IMAGE_BYTES,
 };
 use crate::qr_decode::decode_qr_image_offline_core;
 use crate::state::{
@@ -224,6 +227,14 @@ fn build_pending_mfa_bundle(
     Ok((record, codes, uri, qr, secret_base32))
 }
 
+fn pairing_bundle_from_record(record: &MfaEnrollmentRecord) -> MfaPairingBundle {
+    MfaPairingBundle {
+        totp_config: record.totp_config.clone(),
+        recovery_code_salt: record.recovery_code_salt,
+        recovery_code_hashes: record.recovery_code_hashes.clone(),
+    }
+}
+
 /// Step 1 of 2-step MFA enrollment (`BAS-01`):
 /// Generates a fresh TOTP seed + QR matrix + `PendingMfaEnrollment` in RAM ONLY.
 /// Nothing is persisted to OS DPAPI or the `.aqp` file until `confirm_mfa_enrollment` verifies
@@ -402,13 +413,18 @@ pub fn confirm_mfa_enrollment_core<B: ClipboardBackend, S: MfaSecretStore>(
             .session
             .as_ref()
             .ok_or_else(|| "Vault bloccato".to_owned())?;
+        let mut candidate_payload = session
+            .clone_payload()
+            .map_err(|e| format!("Errore clonazione payload MFA: {e}"))?;
+        candidate_payload.mfa_pairing_bundle = Some(pairing_bundle_from_record(&pending_record));
         session
-            .rekey_preview(
+            .rekey_preview_with_payload(
                 &new_factors,
                 new_policy,
                 header.kdf_params,
                 Some(wrapped_pepper),
                 None,
+                candidate_payload,
             )
             .map_err(|e| format!("Errore rekey vault con MFA: {e}"))?
     };
@@ -584,13 +600,18 @@ pub async fn confirm_mfa_enrollment(
             .session
             .as_ref()
             .ok_or_else(|| "Vault bloccato".to_owned())?;
+        let mut candidate_payload = session
+            .clone_payload()
+            .map_err(|e| format!("Errore clonazione payload MFA: {e}"))?;
+        candidate_payload.mfa_pairing_bundle = Some(pairing_bundle_from_record(&pending_record));
         let (staged, sealed) = session
-            .rekey_preview(
+            .rekey_preview_with_payload(
                 &new_factors,
                 new_policy,
                 header.kdf_params,
                 Some(wrapped_pepper),
                 None,
+                candidate_payload,
             )
             .map_err(|e| format!("Errore rekey vault con MFA: {e}"))?;
         drop(new_factors);
@@ -721,8 +742,19 @@ pub fn disable_vault_mfa_core<B: ClipboardBackend, S: MfaSecretStore>(
             .session
             .as_ref()
             .ok_or_else(|| "Vault bloccato".to_owned())?;
+        let mut candidate_payload = session
+            .clone_payload()
+            .map_err(|e| format!("Errore clonazione payload rimozione MFA: {e}"))?;
+        candidate_payload.mfa_pairing_bundle = None;
         session
-            .rekey_preview(&new_factors, new_policy, header.kdf_params, None, None)
+            .rekey_preview_with_payload(
+                &new_factors,
+                new_policy,
+                header.kdf_params,
+                None,
+                None,
+                candidate_payload,
+            )
             .map_err(|e| format!("Errore rekey rimozione MFA: {e}"))?
     };
     drop(new_factors);
@@ -817,8 +849,19 @@ pub async fn disable_vault_mfa(
             .session
             .as_ref()
             .ok_or_else(|| "Vault bloccato".to_owned())?;
+        let mut candidate_payload = session
+            .clone_payload()
+            .map_err(|e| format!("Errore clonazione payload rimozione MFA: {e}"))?;
+        candidate_payload.mfa_pairing_bundle = None;
         let (staged, sealed) = session
-            .rekey_preview(&new_factors, new_policy, header.kdf_params, None, None)
+            .rekey_preview_with_payload(
+                &new_factors,
+                new_policy,
+                header.kdf_params,
+                None,
+                None,
+                candidate_payload,
+            )
             .map_err(|e| format!("Errore rekey rimozione MFA: {e}"))?;
         drop(new_factors);
 
@@ -1036,13 +1079,18 @@ pub fn confirm_mfa_rotation_core<B: ClipboardBackend, S: MfaSecretStore>(
             .session
             .as_ref()
             .ok_or_else(|| "Vault bloccato".to_owned())?;
+        let mut candidate_payload = session
+            .clone_payload()
+            .map_err(|e| format!("Errore clonazione payload rotazione MFA: {e}"))?;
+        candidate_payload.mfa_pairing_bundle = Some(pairing_bundle_from_record(&new_record));
         session
-            .rekey_preview(
+            .rekey_preview_with_payload(
                 &new_factors,
                 new_policy,
                 header.kdf_params,
                 Some(wrapped_pepper),
                 None,
+                candidate_payload,
             )
             .map_err(|e| format!("Errore rekey rotazione MFA: {e}"))?
     };
@@ -1205,13 +1253,18 @@ pub async fn confirm_mfa_rotation(
             .session
             .as_ref()
             .ok_or_else(|| "Vault bloccato".to_owned())?;
+        let mut candidate_payload = session
+            .clone_payload()
+            .map_err(|e| format!("Errore clonazione payload rotazione MFA: {e}"))?;
+        candidate_payload.mfa_pairing_bundle = Some(pairing_bundle_from_record(&new_record));
         let (staged, sealed) = session
-            .rekey_preview(
+            .rekey_preview_with_payload(
                 &new_factors,
                 new_policy,
                 header.kdf_params,
                 Some(wrapped_pepper),
                 None,
+                candidate_payload,
             )
             .map_err(|e| format!("Errore rekey rotazione MFA: {e}"))?;
         drop(new_factors);
@@ -1487,4 +1540,180 @@ pub fn copy_live_totp_to_clipboard(
         clear_after_secs: DEFAULT_CLIPBOARD_CLEAR_SECS,
         field: "totp".to_owned(),
     })
+}
+
+/// Core testable implementation of `sync_mfa_pairing_bundle` (`ADR-005`).
+///
+/// Backfills `VaultPayload.mfa_pairing_bundle` from the local authorized device's
+/// `MfaSecretStore` for `v1.2.1` vaults without modifying `os_mfa_pepper` or `erk_wrapped_pepper`.
+pub fn sync_mfa_pairing_bundle_core<B: ClipboardBackend, S: MfaSecretStore>(
+    core: &mut CoreState<B>,
+    mfa_store: &S,
+) -> Result<VaultStatusDto, String> {
+    let header = core
+        .session
+        .as_ref()
+        .ok_or_else(|| "Vault bloccato".to_owned())?
+        .header()
+        .map_err(|e| format!("Errore lettura header vault: {e}"))?
+        .clone();
+    if !header.factor_policy_flags.requires_os_pepper() {
+        return Err("L'autenticazione MFA (TOTP) non è attiva su questo vault".to_owned());
+    }
+    let record = mfa_store
+        .load_enrollment(&header.vault_id)
+        .map_err(|_| "Questo dispositivo non è autorizzato per la MFA del vault".to_owned())?;
+    let bundle = pairing_bundle_from_record(&record);
+    stage_and_persist_sync(core, |payload| {
+        payload.mfa_pairing_bundle = Some(bundle);
+        Ok(())
+    })?;
+    Ok(core.status())
+}
+
+/// Explicitly writes `mfa_pairing_bundle` into the unlocked vault payload (`ADR-005`)
+/// so `v1.2.1` vaults with active MFA can be paired on secondary devices immediately.
+#[tauri::command]
+pub async fn sync_mfa_pairing_bundle(state: State<'_, AppState>) -> Result<VaultStatusDto, String> {
+    let vault_id = {
+        let core = state.lock_core()?;
+        let session = core
+            .session
+            .as_ref()
+            .ok_or_else(|| "Vault bloccato".to_owned())?;
+        let header = session
+            .header()
+            .map_err(|e| format!("Errore lettura header vault: {e}"))?;
+        if !header.factor_policy_flags.requires_os_pepper() {
+            return Err("L'autenticazione MFA (TOTP) non è attiva su questo vault".to_owned());
+        }
+        header.vault_id
+    };
+
+    let bundle = tauri::async_runtime::spawn_blocking(move || {
+        let store = default_mfa_store()?;
+        let record = store
+            .load_enrollment(&vault_id)
+            .map_err(|_| "Questo dispositivo non è autorizzato per la MFA del vault".to_owned())?;
+        Ok::<_, String>(pairing_bundle_from_record(&record))
+    })
+    .await
+    .map_err(|e| format!("Errore task sync_mfa_pairing_bundle: {e}"))??;
+
+    stage_and_persist_async(&state, move |payload| {
+        payload.mfa_pairing_bundle = Some(bundle);
+        Ok(())
+    })
+    .await?;
+
+    let core = state.lock_core()?;
+    Ok(core.status())
+}
+
+/// Core testable implementation of `unpair_local_device_mfa` (`ADR-005`).
+///
+/// Deletes ONLY the local device's DPAPI `MfaEnrollmentRecord` (`AQPass:MFA:<vault_id_hex>`)
+/// without touching the shared `.aqp` file or any other authorized device.
+pub fn unpair_local_device_mfa_core<B: ClipboardBackend, S: MfaSecretStore>(
+    core: &mut CoreState<B>,
+    mfa_store: &S,
+    vault_path: Option<&str>,
+) -> Result<VaultStatusDto, String> {
+    let path_opt = vault_path.map(str::trim).filter(|s| !s.is_empty());
+    let vault_id = if let Some(raw_path) = path_opt {
+        let validated = validate_local_path(raw_path, PathPolicy::VaultExisting)?;
+        let prefix = read_header_prefix(&validated)?;
+        let header = inspect_header(&prefix).map_err(|e| format!("Header .aqp non valido: {e}"))?;
+        header.vault_id
+    } else {
+        let session = core.session.as_ref().ok_or_else(|| {
+            "Specificare il percorso del vault oppure sbloccare il vault per rimuovere l'autorizzazione locale."
+                .to_owned()
+        })?;
+        session
+            .header()
+            .map_err(|e| format!("Errore lettura header vault attivo: {e}"))?
+            .vault_id
+    };
+
+    match mfa_store.delete_enrollment(&vault_id) {
+        Ok(()) | Err(MfaError::EnrollmentNotFound) => {}
+        Err(e) => {
+            return Err(format!(
+                "Errore rimozione autorizzazione MFA locale (DPAPI): {e}"
+            ))
+        }
+    }
+
+    if let Some(session) = core.session.as_ref() {
+        if session
+            .header()
+            .is_ok_and(|h| h.vault_id == vault_id)
+        {
+            core.mfa_protection_level = None;
+            core.last_erk_device_paired = false;
+        }
+    }
+
+    Ok(core.status())
+}
+
+/// Removes the local Windows DPAPI MFA enrollment record for this PC (`ADR-005`)
+/// without modifying the `.aqp` file or affecting other paired devices.
+#[tauri::command]
+pub async fn unpair_local_device_mfa(
+    state: State<'_, AppState>,
+    vault_path: Option<String>,
+) -> Result<VaultStatusDto, String> {
+    let path_opt = vault_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let vault_id = if let Some(raw_path) = path_opt {
+        let validated = validate_local_path(&raw_path, PathPolicy::VaultExisting)?;
+        tauri::async_runtime::spawn_blocking(move || {
+            let prefix = read_header_prefix(&validated)?;
+            let header =
+                inspect_header(&prefix).map_err(|e| format!("Header .aqp non valido: {e}"))?;
+            Ok::<_, String>(header.vault_id)
+        })
+        .await
+        .map_err(|e| format!("Errore task lettura header vault: {e}"))??
+    } else {
+        let core = state.lock_core()?;
+        let session = core.session.as_ref().ok_or_else(|| {
+            "Specificare il percorso del vault oppure sbloccare il vault per rimuovere l'autorizzazione locale."
+                .to_owned()
+        })?;
+        session
+            .header()
+            .map_err(|e| format!("Errore lettura header vault attivo: {e}"))?
+            .vault_id
+    };
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let store = default_mfa_store()?;
+        match store.delete_enrollment(&vault_id) {
+            Ok(()) | Err(MfaError::EnrollmentNotFound) => Ok::<_, String>(()),
+            Err(e) => Err(format!(
+                "Errore rimozione autorizzazione MFA locale (DPAPI): {e}"
+            )),
+        }
+    })
+    .await
+    .map_err(|e| format!("Errore task unpair_local_device_mfa: {e}"))??;
+
+    let mut core = state.lock_core()?;
+    if let Some(session) = core.session.as_ref() {
+        if session
+            .header()
+            .is_ok_and(|h| h.vault_id == vault_id)
+        {
+            core.mfa_protection_level = None;
+            core.last_erk_device_paired = false;
+        }
+    }
+    Ok(core.status())
 }

@@ -16,6 +16,7 @@ export interface VaultPolicySummary {
   format_version: number;
   requires_keyfile: boolean;
   requires_totp: boolean;
+  has_local_mfa_enrollment: boolean;
   requires_fido2: boolean;
   has_erk_recovery: boolean;
   memory_kib: number;
@@ -39,6 +40,8 @@ export interface VaultStatus {
   recovery_code_used_policy: RecoveryCodeUsedPolicy | string;
   vault_format_version: number | null;
   has_erk_recovery: boolean;
+  has_mfa_pairing_bundle: boolean;
+  device_paired: boolean;
   last_lock_reason: string | null;
   lock_reason: string | null;
   clipboard_clear_failed: boolean;

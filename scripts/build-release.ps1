@@ -9,16 +9,16 @@
     and optionally runs an offline standalone smoke-test verifying zero TCP/UDP network activity.
 
 .EXAMPLE
-    .\scripts\build-release.ps1 -Version v1.2.1
+    .\scripts\build-release.ps1 -Version v1.2.2
 
 .EXAMPLE
-    .\scripts\build-release.ps1 -Version v1.2.1 -SkipSmokeTest
+    .\scripts\build-release.ps1 -Version v1.2.2 -SkipSmokeTest
 #>
 
 [CmdletBinding()]
 param(
     [ValidatePattern('^v?\d+\.\d+\.\d+([\-+][A-Za-z0-9\.\-]+)?$')]
-    [string]$Version = "v1.2.1",
+    [string]$Version = "v1.2.2",
 
     [switch]$SkipSmokeTest
 )

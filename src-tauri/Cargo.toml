@@ -11,7 +11,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.2.1"
+version = "1.2.2"
 edition = "2021"
 authors = ["Pierpaolo Aquilar"]
 license = "GPL-3.0-only"
@@ -34,7 +34,7 @@ zeroize = { version = "1.8", features = ["derive"] }
 
 [package]
 name = "aq-pass"
-version = "1.2.1"
+version = "1.2.2"
 description = "AQ-Pass — Local-First Offline Password Manager"
 authors = ["Pierpaolo Aquilar"]
 license = "GPL-3.0-only"

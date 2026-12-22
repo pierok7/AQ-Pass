@@ -1,4 +1,4 @@
-# AQ-Pass v1.2.1
+# AQ-Pass v1.2.2
 
 **AQ-Pass** is a **100% offline, local-first desktop password manager** built with **Tauri v2**, **Rust**, and a **Zero-Secret React/TypeScript UI**. Designed with KeePass-grade cryptography, strict OS/process isolation, and zero network exposure (`network_exposure: "none"`), AQ-Pass keeps your credentials, TOTP authenticators, and recovery codes strictly on your machine — with no cloud sync, no telemetry, and no auto-updaters.
 
@@ -17,7 +17,7 @@
   - **4 KiB Block Padding:** Mitigates payload-size metadata leakage.
 - **Separated MFA Store & Emergency Recovery (`AQ-ERK-v1`):**
   - OS-bound secret storage via **Windows DPAPI** (`CRYPTPROTECT_UI_FORBIDDEN`) with **OS/DPAPI domain separation** preventing single-file bypass.
-  - Offline **Emergency Recovery Key (`AQ-ERK-v1`)** with header pepper binding (`AQVault v2`) so you can always recover access if the local OS profile is lost.
+  - Offline **Emergency Recovery Key (`AQ-ERK-v1`)** with header pepper binding (`AQVault v2`) and **Multi-Device Pairing** (`MfaPairingBundle` encrypted inside `VaultPayload`) so you can authorize 2+ Windows PCs on a shared `.aqp` (e.g. OneDrive) without storing DPAPI blobs or plaintext secrets in the `.aqp` file and without invalidating PC 1.
 - **Memory & Clipboard Hygiene:**
   - `Zeroize` / `ZeroizeOnDrop` on key material and secret strings; `[REDACTED]` `Debug` implementations across all secret structs.
   - Windows clipboard copy marks entries with `ExcludeClipboardContentFromMonitorProcessing` and `CanUploadToCloudClipboard = 0` (excluding copied secrets from `Win+V` history and cloud sync) with automatic timed clearing.
@@ -25,7 +25,7 @@
 
 ---
 
-## Features ("KeePass 2027" Edition — v1.2.1)
+## Features ("KeePass 2027" Edition — v1.2.2)
 
 - **Multi-Manager Importer (7 Managers / 11 Formats) & Encrypted Export:**
   - Safe 4-stage pipeline (`Parse -> Normalize -> Zero-Secret Dry-Run & Deduplication -> Atomic Commit`).
@@ -41,6 +41,9 @@
   - Optional *"Ricorda percorso file vault (.aqp)"* toggle (default OFF) with strict `.aqp` validation and one-click *"Dimentica percorso"*.
   - Optional *"Ricorda percorso Keyfile (protetto)"* toggle (default OFF) storing only the local keyfile path encrypted via **Windows DPAPI** (`AQPass:KeyfilePath:<vault_id>`, isolated from MFA). On locked screen only a zero-secret badge (`Keyfile memorizzato (protetto)`) with **Cambia** / **Dimentica** is shown — never the path in DOM or `localStorage`.
   - On-demand **Mostra QR Code** button inside each entry's 2FA section (hidden by default) to transfer TOTP authenticators offline to a new smartphone.
+- **Multi-Device Pairing for Shared 2FA Vaults (`ADR-005`):**
+  - Authorize secondary Windows PCs on the same OneDrive/shared `.aqp` vault via one-time `AQ-ERK-v1` unlock (*"Autorizza questo PC (Multi-Device Pairing)"*), read-only on `.aqp` (zero sync conflicts, PC 1 stays valid, same smartphone TOTP code works on all paired PCs).
+  - Transparent & explicit `v1.2.1` backfill (*"Prepara vault v1.2.1 per Multi-Device"*) and per-PC *"Rimuovi autorizzazione da questo PC"* in *Sicurezza & MFA*.
 - **Safe Atomic Persistence, Snapshots & Pre-Restore Backups:**
   - Atomic write-temp + `fsync` + replace on every save, encrypted `.aqbackup` snapshots, backward-compatible `AQVault v1 → v2` opening, and automatic `pre-restore-*.aqp.bak` backups before every restore/rollback.
 - **Offline Password & Passphrase Generator:**
@@ -70,6 +73,16 @@ AQ-Pass/
 
 ---
 
+## Download & Quick Start (Portable — No Installation Required)
+
+AQ-Pass is distributed as a **single standalone portable executable (`aq-pass.exe`, ~14 MB)** for Windows 10/11 (using the built-in Edge WebView2 runtime):
+
+- **No installer & no admin rights:** download `aq-pass.exe` from [GitHub Releases](https://github.com/pierok7/AQ-Pass/releases) and double-click to run. It writes no installation registry keys, installs no background services, and has no auto-updater (`network_exposure: "none"`).
+- **Optional integrity check:** `SHA256SUMS.txt` is **not** required to run the app — it is provided only if you want to verify the binary hash.
+- **Full End-User Guide (Italian):** see [GUIDA-UTENTE.md](GUIDA-UTENTE.md) for step-by-step instructions (creating your first vault, Keyfile, 2FA/TOTP, `AQ-ERK-v1` recovery, import/export, backups, and multi-PC considerations).
+
+---
+
 ## Building from Source (Windows Portable)
 
 ### Prerequisites
@@ -86,18 +99,18 @@ This builds `dist/` and compiles the standalone binary at `src-tauri\target\rele
 
 ### Deterministic Release Build & Offline Smoke-Test (Recommended)
 ```powershell
-.\scripts\build-release.ps1 -Version v1.2.1
+.\scripts\build-release.ps1 -Version v1.2.2
 ```
 This script:
 1. Builds the frontend (`npm run build`).
 2. Compiles `aq-pass.exe` in release mode with `--features custom-protocol`.
 3. Runs the full verification test suite (`cargo test --workspace`, `cargo test --package aq-pass --features custom-protocol`, and `npm run test`).
-4. Packages `releases\v1.2.1\aq-pass.exe`, `SHA256SUMS.txt` (UTF-8 without BOM), and `vault_format_version.txt` (`2`).
+4. Packages `releases\v1.2.2\aq-pass.exe`, `SHA256SUMS.txt` (UTF-8 without BOM), and `vault_format_version.txt` (`2`).
 5. Executes a standalone offline smoke-test verifying that port `1420` is closed, `aq-pass.exe` launches cleanly with a visible window, and **0 TCP connections / 0 UDP endpoints** are opened by the binary or its entire recursive descendant process tree (including `msedgewebview2.exe` grandchild processes).
 
 To skip the interactive smoke-test (e.g., headless CI):
 ```powershell
-.\scripts\build-release.ps1 -Version v1.2.1 -SkipSmokeTest
+.\scripts\build-release.ps1 -Version v1.2.2 -SkipSmokeTest
 ```
 
 ---
@@ -107,8 +120,8 @@ To skip the interactive smoke-test (e.g., headless CI):
 Before running a packaged release binary, verify its integrity against `SHA256SUMS.txt`:
 
 ```powershell
-Get-Content .\releases\v1.2.1\SHA256SUMS.txt
-(Get-FileHash -Algorithm SHA256 .\releases\v1.2.1\aq-pass.exe).Hash.ToLowerInvariant()
+Get-Content .\releases\v1.2.2\SHA256SUMS.txt
+(Get-FileHash -Algorithm SHA256 .\releases\v1.2.2\aq-pass.exe).Hash.ToLowerInvariant()
 ```
 The two SHA-256 digests must match identically.
 
@@ -120,10 +133,10 @@ If you need to revert to a previously packaged version (and optionally restore a
 
 ```powershell
 # Dry-run verification (no files modified)
-.\scripts\rollback-build.ps1 -Version v1.2.1 -ReleasesRoot .\releases -InstallPath .\aq-pass.exe -DryRun
+.\scripts\rollback-build.ps1 -Version v1.2.2 -ReleasesRoot .\releases -InstallPath .\aq-pass.exe -DryRun
 
 # Execute binary rollback
-.\scripts\rollback-build.ps1 -Version v1.2.1 -ReleasesRoot .\releases -InstallPath .\aq-pass.exe
+.\scripts\rollback-build.ps1 -Version v1.2.2 -ReleasesRoot .\releases -InstallPath .\aq-pass.exe
 
 # Execute binary + vault backup rollback
 .\scripts\rollback-build.ps1 -Version v1.0.0 -ReleasesRoot .\releases -InstallPath .\aq-pass.exe `

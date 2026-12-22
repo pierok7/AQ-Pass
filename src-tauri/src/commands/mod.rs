@@ -11,11 +11,12 @@ use std::path::PathBuf;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use aq_backup::atomic_write_file;
+use aq_mfa::MfaSecretStore;
 use aq_platform::ClipboardBackend;
-use aq_vault::VaultPayload;
+use aq_vault::{MfaPairingBundle, VaultPayload, VaultSession};
 use zeroize::Zeroizing;
 
-use crate::state::{AppState, CoreState};
+use crate::state::{default_mfa_store, AppState, CoreState};
 
 pub use backup::*;
 pub use entries::*;
@@ -58,6 +59,30 @@ pub(crate) fn validate_master_password_policy(pw: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Transparently backfills `mfa_pairing_bundle` for `v1.2.1` vaults with active MFA
+/// when saved from an already-authorized device (`ADR-005`).
+fn maybe_backfill_mfa_pairing_bundle(session: &VaultSession, candidate: &mut VaultPayload) {
+    if candidate.mfa_pairing_bundle.is_some() {
+        return;
+    }
+    let Ok(header) = session.header() else {
+        return;
+    };
+    if !header.factor_policy_flags.requires_os_pepper() {
+        return;
+    }
+    let Ok(store) = default_mfa_store() else {
+        return;
+    };
+    if let Ok(record) = store.load_enrollment(&header.vault_id) {
+        candidate.mfa_pairing_bundle = Some(MfaPairingBundle {
+            totp_config: record.totp_config.clone(),
+            recovery_code_salt: record.recovery_code_salt,
+            recovery_code_hashes: record.recovery_code_hashes.clone(),
+        });
+    }
+}
+
 /// Synchronous atomic staging helper for deterministic tests & core functions (`ALT-10`).
 ///
 /// 1. Clones `VaultPayload` from `core.session`.
@@ -86,6 +111,7 @@ where
         .clone_payload()
         .map_err(|e| format!("Errore clonazione payload: {e}"))?;
     let output = mutate(&mut candidate)?;
+    maybe_backfill_mfa_pairing_bundle(session, &mut candidate);
     let (new_nonce, sealed) = session
         .seal_payload_preview(&candidate)
         .map_err(|e| format!("Errore cifratura anteprima vault: {e}"))?;
@@ -154,6 +180,7 @@ where
             .clone_payload()
             .map_err(|e| format!("Errore clonazione payload: {e}"))?;
         let output = mutate(&mut candidate)?;
+        maybe_backfill_mfa_pairing_bundle(session, &mut candidate);
         let (new_nonce, sealed) = session
             .seal_payload_preview(&candidate)
             .map_err(|e| format!("Errore cifratura anteprima vault: {e}"))?;

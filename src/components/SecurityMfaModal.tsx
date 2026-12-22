@@ -108,6 +108,44 @@ export const SecurityMfaModal: React.FC<SecurityMfaModalProps> = ({
     }
   };
 
+  const handleSyncPairingBundle = async () => {
+    setError(null);
+    setNotice(null);
+    setBusy(true);
+    try {
+      const updated = await api.syncMfaPairingBundle();
+      onStatusUpdated(updated);
+      setNotice(
+        'Vault preparato per il Multi-Device Pairing: ora puoi associare altri PC usando la Emergency Recovery Key (AQ-ERK-v1).',
+      );
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleUnpairLocalDevice = async () => {
+    setError(null);
+    setNotice(null);
+    const ok = window.confirm(
+      "Vuoi rimuovere l'autorizzazione MFA locale (Windows DPAPI) da questo PC? Verrà rimosso solo il record DPAPI locale senza toccare il file .aqp né gli altri PC.",
+    );
+    if (!ok) return;
+    setBusy(true);
+    try {
+      const updated = await api.unpairLocalDeviceMfa();
+      onStatusUpdated(updated);
+      setNotice(
+        'Autorizzazione MFA locale rimossa da questo PC (il file .aqp e gli altri PC non sono stati toccati).',
+      );
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const buildCurrentMfaFactorParams = () => {
     const trimmed = currentMfaFactorInput.trim();
     return {
@@ -331,6 +369,13 @@ export const SecurityMfaModal: React.FC<SecurityMfaModalProps> = ({
               </span>
               {status.has_totp_policy && <span className="pill pill-ok">MFA Attiva</span>}
               {status.has_erk_recovery && <span className="pill pill-accent">ERK v2 Attiva</span>}
+              {status.has_totp_policy && (
+                <span className={`pill ${status.has_mfa_pairing_bundle ? 'pill-ok' : 'pill-warn'}`}>
+                  {status.has_mfa_pairing_bundle
+                    ? 'Multi-Device Pairing: Attivo'
+                    : 'Multi-Device Pairing: Non preparato (v1.2.1)'}
+                </span>
+              )}
             </div>
           </div>
           <button type="button" className="btn btn-ghost" onClick={onClose} aria-label="Chiudi modale">
@@ -851,6 +896,42 @@ export const SecurityMfaModal: React.FC<SecurityMfaModalProps> = ({
 
             {status.has_totp_policy && !pendingRotation && (
               <div className="stack-md">
+                <div className="mfa-gate-box stack-sm">
+                  <div className="actions-row-between">
+                    <span className="field-label">Multi-Device Pairing (Windows DPAPI)</span>
+                    <span
+                      className={`pill ${status.has_mfa_pairing_bundle ? 'pill-ok' : 'pill-warn'}`}
+                    >
+                      {status.has_mfa_pairing_bundle ? 'Bundle presente' : 'Vault v1.2.1'}
+                    </span>
+                  </div>
+                  <p className="muted-text">
+                    {status.has_mfa_pairing_bundle
+                      ? 'Questo vault contiene il bundle cifrato per associare altri PC tramite AQ-ERK-v1 senza modificare il file .aqp su OneDrive.'
+                      : 'Questo vault v1.2.1 non contiene ancora il bundle Multi-Device. Preparalo da questo PC autorizzato per poter associare altri PC con AQ-ERK-v1.'}
+                  </p>
+                  <div className="actions-row">
+                    {!status.has_mfa_pairing_bundle && (
+                      <button
+                        type="button"
+                        className="btn btn-secondary"
+                        onClick={() => void handleSyncPairingBundle()}
+                        disabled={busy}
+                      >
+                        Prepara vault v1.2.1 per Multi-Device
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="btn btn-ghost"
+                      onClick={() => void handleUnpairLocalDevice()}
+                      disabled={busy}
+                    >
+                      Rimuovi autorizzazione da questo PC
+                    </button>
+                  </div>
+                </div>
+
                 <div className="field-group">
                   <label htmlFor="mfa-manage-pw" className="field-label">
                     Master Password corrente (per disattivazione MFA)

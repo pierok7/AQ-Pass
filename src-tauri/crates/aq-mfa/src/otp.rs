@@ -135,7 +135,7 @@ impl<'de> Deserialize<'de> for OtpSeed {
 }
 
 /// TOTP (RFC 6238) configuration with redacted Debug/Display and ZeroizeOnDrop.
-#[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct TotpConfig {
     pub seed: OtpSeed,
     #[zeroize(skip)]

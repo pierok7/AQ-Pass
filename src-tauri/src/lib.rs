@@ -126,6 +126,8 @@ pub fn run() {
             commands::disable_vault_mfa,
             commands::begin_mfa_rotation,
             commands::confirm_mfa_rotation,
+            commands::sync_mfa_pairing_bundle,
+            commands::unpair_local_device_mfa,
             commands::decode_qr_image_offline,
             commands::get_live_totp_codes,
             commands::copy_live_totp_to_clipboard,
@@ -174,8 +176,9 @@ mod integration_tests {
         create_vault_with_options_core, disable_vault_mfa_core,
         forget_remembered_keyfile_path_core, get_remembered_keyfile_path_core,
         inspect_vault_policy_core, inspect_vault_policy_with_store, recover_vault_with_erk_core,
-        reveal_entry_secret_core, save_entry_core, set_remembered_keyfile_path_core,
-        unlock_vault_core, unlock_vault_with_keyfile_options_core,
+        recover_vault_with_erk_with_store_core, reveal_entry_secret_core, save_entry_core,
+        set_remembered_keyfile_path_core, sync_mfa_pairing_bundle_core,
+        unpair_local_device_mfa_core, unlock_vault_core, unlock_vault_with_keyfile_options_core,
     };
     use crate::dto::{CustomFieldDto, SaveEntryInput};
     use crate::state::{lock_core_or_poison_lock, CoreState};
@@ -1427,6 +1430,247 @@ mod integration_tests {
         .unwrap();
         assert!(set_remembered_keyfile_path_core(&core3, &store, Some(&kf1_str)).is_err());
         assert!(set_remembered_keyfile_path_core(&core3, &store, None).is_ok());
+    }
+
+    #[test]
+    fn adr005_multi_device_pairing_end_to_end_and_anti_single_file_bypass() {
+        let tmp = TempTestDir::new("adr005_e2e");
+        let vault_path = tmp.path().join("shared_onedrive.aqp");
+        let vault_str = vault_path.to_string_lossy().into_owned();
+
+        let store_pc1 = InMemoryMfaStore::new();
+        let store_pc2 = InMemoryMfaStore::new();
+        let mut pc1 = CoreState::new(InMemoryClipboardBackend::new());
+        let mut pc2 = CoreState::new(InMemoryClipboardBackend::new());
+
+        // 1. PC 1 creates vault with TOTP MFA and confirms enrollment
+        let created = create_vault_core(
+            &mut pc1,
+            &store_pc1,
+            &vault_str,
+            "Adr005Master!2026".to_owned(),
+            None,
+            true,
+            KdfParams::for_testing(),
+        )
+        .unwrap();
+        let totp_cfg = aq_mfa::OtpAuthUri::parse(created.otpauth_uri.as_deref().unwrap())
+            .unwrap()
+            .to_totp_config()
+            .unwrap();
+        let confirm_code = totp_code(&totp_cfg, now_unix_test()).unwrap();
+        let confirmed = confirm_mfa_enrollment_core(
+            &mut pc1,
+            &store_pc1,
+            confirm_code,
+            "Adr005Master!2026".to_owned(),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(confirmed.status.has_mfa_pairing_bundle);
+        let erk = confirmed.emergency_recovery_key.clone();
+        let vault_id: [u8; 16] = Uuid::parse_str(&created.vault_id).unwrap().into_bytes();
+        pc1.lock_now(LockReason::Manual);
+
+        // 2. Policy inspection: PC 1 has local enrollment, PC 2 does not
+        let pol_pc1 = inspect_vault_policy_with_store(&vault_str, Some(&store_pc1)).unwrap();
+        let pol_pc2 = inspect_vault_policy_with_store(&vault_str, Some(&store_pc2)).unwrap();
+        assert!(pol_pc1.requires_totp);
+        assert!(pol_pc1.has_local_mfa_enrollment);
+        assert!(pol_pc2.requires_totp);
+        assert!(!pol_pc2.has_local_mfa_enrollment);
+
+        // 3. Anti Single-File Bypass: PC 2 without ERK fails with UNIFORM_UNLOCK_ERROR
+        let err = unlock_vault_core(
+            &mut pc2,
+            &store_pc2,
+            &vault_str,
+            "Adr005Master!2026".to_owned(),
+            None,
+            Some("000000".to_owned()),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err, "Credenziali o fattore MFA non validi");
+
+        // Header & raw .aqp must never leak os_mfa_pepper or TOTP seed in clear
+        let rec_pc1 = store_pc1.load_enrollment(&vault_id).unwrap();
+        let raw_bytes_before = fs::read(&vault_path).unwrap();
+        assert!(
+            !raw_bytes_before
+                .windows(rec_pc1.os_mfa_pepper.len())
+                .any(|w| w == rec_pc1.os_mfa_pepper.as_slice()),
+            "os_mfa_pepper must NEVER appear in clear in .aqp"
+        );
+        assert!(
+            !raw_bytes_before
+                .windows(rec_pc1.totp_config.seed.as_bytes().len())
+                .any(|w| w == rec_pc1.totp_config.seed.as_bytes()),
+            "TOTP seed must NEVER appear in clear in .aqp"
+        );
+        let sha_before = aq_backup::sha256_hex(&raw_bytes_before);
+
+        // 4. PC 2 pairs via ERK with authorize_this_device = true
+        let recovered = recover_vault_with_erk_with_store_core(
+            &mut pc2,
+            Some(&store_pc2),
+            &vault_str,
+            "Adr005Master!2026".to_owned(),
+            None,
+            erk,
+            true,
+        )
+        .unwrap();
+        assert!(recovered.unlocked);
+        assert!(recovered.device_paired);
+        assert!(recovered.has_mfa_pairing_bundle);
+        pc2.lock_now(LockReason::Manual);
+
+        // .aqp file on disk MUST remain untouched (identical SHA-256)
+        let sha_after = aq_backup::sha256_hex(&fs::read(&vault_path).unwrap());
+        assert_eq!(sha_before, sha_after, "Pairing PC 2 must be read-only on .aqp");
+
+        // PC 2 store now holds identical os_mfa_pepper and totp_config
+        let rec_pc2 = store_pc2.load_enrollment(&vault_id).unwrap();
+        assert_eq!(rec_pc1.os_mfa_pepper.as_slice(), rec_pc2.os_mfa_pepper.as_slice());
+        assert_eq!(rec_pc1.totp_config, rec_pc2.totp_config);
+
+        // 5. Both PC 1 and PC 2 unlock normally using the SAME 6-digit TOTP code
+        let shared_totp = totp_code(&totp_cfg, now_unix_test() + 30).unwrap();
+        let u1 = unlock_vault_core(
+            &mut pc1,
+            &store_pc1,
+            &vault_str,
+            "Adr005Master!2026".to_owned(),
+            None,
+            Some(shared_totp.clone()),
+            None,
+        )
+        .unwrap();
+        assert!(u1.unlocked);
+        let u2 = unlock_vault_core(
+            &mut pc2,
+            &store_pc2,
+            &vault_str,
+            "Adr005Master!2026".to_owned(),
+            None,
+            Some(shared_totp),
+            None,
+        )
+        .unwrap();
+        assert!(u2.unlocked);
+    }
+
+    #[test]
+    fn adr005_v121_backward_compat_backfill_and_unpair_local_device() {
+        let tmp = TempTestDir::new("adr005_v121");
+        let vault_path = tmp.path().join("legacy_v121.aqp");
+        let vault_str = vault_path.to_string_lossy().into_owned();
+
+        let store_pc1 = InMemoryMfaStore::new();
+        let store_pc2 = InMemoryMfaStore::new();
+        let mut pc1 = CoreState::new(InMemoryClipboardBackend::new());
+        let mut pc2 = CoreState::new(InMemoryClipboardBackend::new());
+
+        // 1. Create MFA vault on PC 1
+        let created = create_vault_core(
+            &mut pc1,
+            &store_pc1,
+            &vault_str,
+            "LegacyV121Pass!2026".to_owned(),
+            None,
+            true,
+            KdfParams::for_testing(),
+        )
+        .unwrap();
+        let totp_cfg = aq_mfa::OtpAuthUri::parse(created.otpauth_uri.as_deref().unwrap())
+            .unwrap()
+            .to_totp_config()
+            .unwrap();
+        let confirm_code = totp_code(&totp_cfg, now_unix_test()).unwrap();
+        let confirmed = confirm_mfa_enrollment_core(
+            &mut pc1,
+            &store_pc1,
+            confirm_code,
+            "LegacyV121Pass!2026".to_owned(),
+            None,
+            None,
+        )
+        .unwrap();
+        let erk = confirmed.emergency_recovery_key.clone();
+        let vault_id: [u8; 16] = Uuid::parse_str(&created.vault_id).unwrap().into_bytes();
+
+        // Simulate v1.2.1 payload by stripping mfa_pairing_bundle and re-sealing on disk
+        {
+            let session = pc1.session.as_mut().unwrap();
+            let mut payload = session.clone_payload().unwrap();
+            payload.mfa_pairing_bundle = None;
+            let (nonce, sealed) = session.seal_payload_preview(&payload).unwrap();
+            aq_backup::atomic_write_file(&vault_path, &sealed).unwrap();
+            session.commit_payload(payload, nonce).unwrap();
+        }
+        pc1.lock_now(LockReason::Manual);
+
+        // 2. PC 2 opens v1.2.1 vault via ERK with authorize_this_device = true:
+        //    unlock succeeds, device_paired == false, store_pc2 stays empty
+        let rec_legacy = recover_vault_with_erk_with_store_core(
+            &mut pc2,
+            Some(&store_pc2),
+            &vault_str,
+            "LegacyV121Pass!2026".to_owned(),
+            None,
+            erk.clone(),
+            true,
+        )
+        .unwrap();
+        assert!(rec_legacy.unlocked);
+        assert!(!rec_legacy.device_paired);
+        assert!(!rec_legacy.has_mfa_pairing_bundle);
+        assert!(store_pc2.load_enrollment(&vault_id).is_err());
+        pc2.lock_now(LockReason::Manual);
+
+        // 3. PC 1 unlocks and runs sync_mfa_pairing_bundle_core (backfill)
+        let code_pc1 = totp_code(&totp_cfg, now_unix_test() + 30).unwrap();
+        unlock_vault_core(
+            &mut pc1,
+            &store_pc1,
+            &vault_str,
+            "LegacyV121Pass!2026".to_owned(),
+            None,
+            Some(code_pc1),
+            None,
+        )
+        .unwrap();
+        let synced = sync_mfa_pairing_bundle_core(&mut pc1, &store_pc1).unwrap();
+        assert!(synced.has_mfa_pairing_bundle);
+        pc1.lock_now(LockReason::Manual);
+
+        // 4. PC 2 can now pair via ERK
+        let rec_paired = recover_vault_with_erk_with_store_core(
+            &mut pc2,
+            Some(&store_pc2),
+            &vault_str,
+            "LegacyV121Pass!2026".to_owned(),
+            None,
+            erk,
+            true,
+        )
+        .unwrap();
+        assert!(rec_paired.unlocked);
+        assert!(rec_paired.device_paired);
+        assert!(store_pc2.load_enrollment(&vault_id).is_ok());
+
+        // 5. unpair_local_device_mfa removes ONLY store_pc2, leaving .aqp and store_pc1 intact
+        let sha_before_unpair = aq_backup::sha256_hex(&fs::read(&vault_path).unwrap());
+        let unpaired = unpair_local_device_mfa_core(&mut pc2, &store_pc2, None).unwrap();
+        assert!(!unpaired.device_paired);
+        assert!(store_pc2.load_enrollment(&vault_id).is_err());
+        assert!(store_pc1.load_enrollment(&vault_id).is_ok());
+        assert_eq!(
+            sha_before_unpair,
+            aq_backup::sha256_hex(&fs::read(&vault_path).unwrap())
+        );
     }
 }
 

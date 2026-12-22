@@ -44,23 +44,31 @@ use crate::path_guard::{
     read_capped_file, read_header_prefix, validate_local_path, PathPolicy, MAX_KEYFILE_BYTES,
     MAX_VAULT_FILE_BYTES,
 };
-use crate::state::{default_mfa_store, AppState, CoreState, PendingMfaEnrollment};
+use crate::state::{default_mfa_store, ActiveMfaStore, AppState, CoreState, PendingMfaEnrollment};
 
 const UNIFORM_UNLOCK_ERROR: &str = "Credenziali o fattore MFA non validi";
 const MISSING_REMEMBERED_KEYFILE_ERROR: &str = "Il Keyfile memorizzato non è disponibile su disco (supporto rimovibile scollegato o file spostato). Ricollega il supporto oppure clicca \"Dimentica\" per selezionare un altro Keyfile.";
 
-pub fn inspect_vault_policy_with_store<S: KeyfilePathStore>(
+pub fn inspect_vault_policy_with_store<S: MfaSecretStore + KeyfilePathStore>(
     vault_path: &str,
-    keyfile_store: Option<&S>,
+    store: Option<&S>,
 ) -> Result<VaultPolicySummary, String> {
     let validated = validate_local_path(vault_path, PathPolicy::VaultExisting)?;
     let prefix = read_header_prefix(&validated)?;
     let header = inspect_header(&prefix).map_err(|e| format!("Header .aqp non valido: {e}"))?;
     let requires_keyfile = header.factor_policy_flags.contains(FactorPolicyFlags::KEYFILE);
     let has_remembered_keyfile = if requires_keyfile {
-        keyfile_store
-            .and_then(|store| store.has_keyfile_path(&header.vault_id).ok())
+        store
+            .and_then(|s| s.has_keyfile_path(&header.vault_id).ok())
             .unwrap_or(false)
+    } else {
+        false
+    };
+    let requires_totp = header.factor_policy_flags.requires_os_pepper();
+    let has_local_mfa_enrollment = if requires_totp {
+        store
+            .and_then(|s| s.load_enrollment(&header.vault_id).ok())
+            .is_some()
     } else {
         false
     };
@@ -69,7 +77,8 @@ pub fn inspect_vault_policy_with_store<S: KeyfilePathStore>(
         format_version: header.format_version,
         requires_keyfile,
         has_remembered_keyfile,
-        requires_totp: header.factor_policy_flags.requires_os_pepper(),
+        requires_totp,
+        has_local_mfa_enrollment,
         requires_fido2: header
             .factor_policy_flags
             .contains(FactorPolicyFlags::HW_FIDO2_HMAC),
@@ -225,6 +234,7 @@ pub fn create_vault_with_options_core<B: ClipboardBackend, S: MfaSecretStore + K
     core.pending_mfa_enrollment = pending_enrollment;
     core.pending_mfa_rotation = None;
     core.unlocked_via_erk = false;
+    core.last_erk_device_paired = false;
     core.clipboard_clear_failed = false;
     core.shreddable_import_files.clear();
 
@@ -424,6 +434,7 @@ pub async fn create_vault(
     core.pending_mfa_enrollment = pending_enrollment;
     core.pending_mfa_rotation = None;
     core.unlocked_via_erk = false;
+    core.last_erk_device_paired = false;
     core.clipboard_clear_failed = false;
     core.shreddable_import_files.clear();
 
@@ -643,6 +654,7 @@ pub fn unlock_vault_with_keyfile_options_core<
     core.pending_mfa_enrollment = None;
     core.pending_mfa_rotation = None;
     core.unlocked_via_erk = false;
+    core.last_erk_device_paired = false;
     core.clipboard_clear_failed = false;
     core.shreddable_import_files.clear();
 
@@ -897,6 +909,7 @@ pub async fn unlock_vault(
     core.pending_mfa_enrollment = None;
     core.pending_mfa_rotation = None;
     core.unlocked_via_erk = false;
+    core.last_erk_device_paired = false;
     core.clipboard_clear_failed = false;
     core.shreddable_import_files.clear();
 
@@ -1221,13 +1234,16 @@ pub async fn change_master_password(
     Ok(core.status())
 }
 
-/// Core testable implementation of `recover_vault_with_erk` (`ALT-08`).
-pub fn recover_vault_with_erk_core<B: ClipboardBackend>(
+/// Core testable implementation of `recover_vault_with_erk` with optional
+/// ADR-005 Multi-Device Pairing (`authorize_this_device`).
+pub fn recover_vault_with_erk_with_store_core<B: ClipboardBackend, S: MfaSecretStore>(
     core: &mut CoreState<B>,
+    mfa_store: Option<&S>,
     vault_path: &str,
     master_password: String,
     keyfile_bytes: Option<Vec<u8>>,
     emergency_recovery_key: String,
+    authorize_this_device: bool,
 ) -> Result<VaultStatusDto, String> {
     let validated_path = validate_local_path(vault_path, PathPolicy::VaultExisting)?;
     let mut pw_guard = Zeroizing::new(master_password);
@@ -1265,20 +1281,66 @@ pub fn recover_vault_with_erk_core<B: ClipboardBackend>(
         .map_err(|_| UNIFORM_UNLOCK_ERROR.to_owned())?;
     drop(factors);
 
+    let mut device_paired = false;
+    let mut paired_protection_level: Option<MfaProtectionLevel> = None;
+    if authorize_this_device {
+        if let Some(store) = mfa_store {
+            if let Ok(Some(mut bundle)) = session.mfa_pairing_bundle() {
+                let protection_level = active_store_protection_level();
+                let record = MfaEnrollmentRecord {
+                    os_mfa_pepper: pepper.clone(),
+                    totp_config: bundle.totp_config.clone(),
+                    recovery_code_salt: bundle.recovery_code_salt,
+                    recovery_code_hashes: bundle.recovery_code_hashes.clone(),
+                    failed_attempts: 0,
+                    locked_until_unix: None,
+                    last_totp_step: None,
+                    protection_level,
+                };
+                bundle.zeroize();
+                store
+                    .store_enrollment(&header.vault_id, &record)
+                    .map_err(|e| format!("Errore salvataggio pairing MFA locale (DPAPI): {e}"))?;
+                device_paired = true;
+                paired_protection_level = Some(protection_level);
+            }
+        }
+    }
+
     core.session_epoch = core.session_epoch.wrapping_add(1);
     core.payload_revision = 0;
     core.session = Some(session);
     core.vault_path = Some(validated_path);
     core.autolock.reset_after_unlock(Instant::now());
     core.last_lock_reason = None;
-    core.mfa_protection_level = None;
+    core.mfa_protection_level = paired_protection_level;
     core.pending_mfa_enrollment = None;
     core.pending_mfa_rotation = None;
     core.unlocked_via_erk = true;
+    core.last_erk_device_paired = device_paired;
     core.clipboard_clear_failed = false;
     core.shreddable_import_files.clear();
 
     Ok(core.status())
+}
+
+/// Core testable implementation of `recover_vault_with_erk` (`ALT-08`).
+pub fn recover_vault_with_erk_core<B: ClipboardBackend>(
+    core: &mut CoreState<B>,
+    vault_path: &str,
+    master_password: String,
+    keyfile_bytes: Option<Vec<u8>>,
+    emergency_recovery_key: String,
+) -> Result<VaultStatusDto, String> {
+    recover_vault_with_erk_with_store_core::<B, ActiveMfaStore>(
+        core,
+        None,
+        vault_path,
+        master_password,
+        keyfile_bytes,
+        emergency_recovery_key,
+        false,
+    )
 }
 
 #[tauri::command]
@@ -1288,8 +1350,10 @@ pub async fn recover_vault_with_erk(
     master_password: String,
     keyfile_bytes: Option<Vec<u8>>,
     emergency_recovery_key: String,
+    authorize_this_device: Option<bool>,
 ) -> Result<VaultStatusDto, String> {
     let _unlock_guard = state.unlock_lock.lock().await;
+    let do_pair = authorize_this_device.unwrap_or(false);
 
     let validated_path = validate_local_path(&vault_path, PathPolicy::VaultExisting)?;
     let mut pw_guard = Zeroizing::new(master_password);
@@ -1297,35 +1361,68 @@ pub async fn recover_vault_with_erk(
     let erk_str = Zeroizing::new(emergency_recovery_key);
 
     let p_clone = validated_path.clone();
-    let session = tauri::async_runtime::spawn_blocking(move || {
-        let data = read_capped_file(&p_clone, MAX_VAULT_FILE_BYTES)?;
-        let header = inspect_header(&data).map_err(|e| format!("File .aqp non valido: {e}"))?;
-        let wrapped_pepper = header.erk_wrapped_pepper.ok_or_else(|| {
-            "Questo vault non contiene un blocco Emergency Recovery Kit (AQVault v2)".to_owned()
-        })?;
-        if header.factor_policy_flags.contains(FactorPolicyFlags::KEYFILE) && kf_guard.is_none() {
-            pw_guard.zeroize();
-            return Err(
-                "Questo vault richiede il Keyfile oltre all'Emergency Recovery Key.".to_owned(),
-            );
-        }
-        let erk = EmergencyRecoveryKey::parse_formatted(erk_str.as_str()).map_err(|_| {
-            "Emergency Recovery Key non valido (formato atteso: AQ-ERK-v1-...)".to_owned()
-        })?;
-        let pepper = unwrap_pepper_with_erk(&erk, &header.vault_id, &wrapped_pepper)
-            .map_err(|_| UNIFORM_UNLOCK_ERROR.to_owned())?;
+    let (session, device_paired, paired_protection_level) =
+        tauri::async_runtime::spawn_blocking(move || {
+            let data = read_capped_file(&p_clone, MAX_VAULT_FILE_BYTES)?;
+            let header = inspect_header(&data).map_err(|e| format!("File .aqp non valido: {e}"))?;
+            let wrapped_pepper = header.erk_wrapped_pepper.ok_or_else(|| {
+                "Questo vault non contiene un blocco Emergency Recovery Kit (AQVault v2)".to_owned()
+            })?;
+            if header.factor_policy_flags.contains(FactorPolicyFlags::KEYFILE) && kf_guard.is_none()
+            {
+                pw_guard.zeroize();
+                return Err(
+                    "Questo vault richiede il Keyfile oltre all'Emergency Recovery Key.".to_owned(),
+                );
+            }
+            let erk = EmergencyRecoveryKey::parse_formatted(erk_str.as_str()).map_err(|_| {
+                "Emergency Recovery Key non valido (formato atteso: AQ-ERK-v1-...)".to_owned()
+            })?;
+            let pepper = unwrap_pepper_with_erk(&erk, &header.vault_id, &wrapped_pepper)
+                .map_err(|_| UNIFORM_UNLOCK_ERROR.to_owned())?;
 
-        let mut factors =
-            UnlockFactors::with_password(pw_guard.as_str()).with_os_mfa_pepper(*pepper);
-        pw_guard.zeroize();
-        if let Some(ref mut kf) = kf_guard {
-            factors = factors.with_keyfile(kf.as_slice().to_vec());
-            kf.zeroize();
-        }
-        VaultSession::open_from_bytes(&data, &factors).map_err(|_| UNIFORM_UNLOCK_ERROR.to_owned())
-    })
-    .await
-    .map_err(|e| format!("Errore task recover_vault_with_erk: {e}"))??;
+            let mut factors =
+                UnlockFactors::with_password(pw_guard.as_str()).with_os_mfa_pepper(*pepper);
+            pw_guard.zeroize();
+            if let Some(ref mut kf) = kf_guard {
+                factors = factors.with_keyfile(kf.as_slice().to_vec());
+                kf.zeroize();
+            }
+            let session = VaultSession::open_from_bytes(&data, &factors)
+                .map_err(|_| UNIFORM_UNLOCK_ERROR.to_owned())?;
+            drop(factors);
+
+            let mut device_paired = false;
+            let mut paired_protection_level: Option<MfaProtectionLevel> = None;
+            if do_pair {
+                if let Ok(Some(mut bundle)) = session.mfa_pairing_bundle() {
+                    let store = default_mfa_store()?;
+                    let protection_level = active_store_protection_level();
+                    let record = MfaEnrollmentRecord {
+                        os_mfa_pepper: pepper.clone(),
+                        totp_config: bundle.totp_config.clone(),
+                        recovery_code_salt: bundle.recovery_code_salt,
+                        recovery_code_hashes: bundle.recovery_code_hashes.clone(),
+                        failed_attempts: 0,
+                        locked_until_unix: None,
+                        last_totp_step: None,
+                        protection_level,
+                    };
+                    bundle.zeroize();
+                    store
+                        .store_enrollment(&header.vault_id, &record)
+                        .map_err(|e| {
+                            format!("Errore salvataggio pairing MFA locale (DPAPI): {e}")
+                        })?;
+                    device_paired = true;
+                    paired_protection_level = Some(protection_level);
+                }
+            }
+
+            Ok::<_, String>((session, device_paired, paired_protection_level))
+        })
+        .await
+        .map_err(|e| format!("Errore task recover_vault_with_erk: {e}"))??;
 
     let mut core = state.lock_core()?;
     core.session_epoch = core.session_epoch.wrapping_add(1);
@@ -1334,10 +1431,11 @@ pub async fn recover_vault_with_erk(
     core.vault_path = Some(validated_path);
     core.autolock.reset_after_unlock(Instant::now());
     core.last_lock_reason = None;
-    core.mfa_protection_level = None;
+    core.mfa_protection_level = paired_protection_level;
     core.pending_mfa_enrollment = None;
     core.pending_mfa_rotation = None;
     core.unlocked_via_erk = true;
+    core.last_erk_device_paired = device_paired;
     core.clipboard_clear_failed = false;
     core.shreddable_import_files.clear();
 

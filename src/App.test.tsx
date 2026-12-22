@@ -38,6 +38,8 @@ function makeStatus(overrides: Partial<VaultStatus> = {}): VaultStatus {
     recovery_code_used_policy: 'mark_struck_through',
     vault_format_version: 2,
     has_erk_recovery: false,
+    has_mfa_pairing_bundle: false,
+    device_paired: false,
     last_lock_reason: null,
     lock_reason: null,
     clipboard_clear_failed: false,
@@ -84,7 +86,7 @@ const SAMPLE_ENTRIES: EntryMetadata[] = [
   },
 ];
 
-describe('AQ-Pass v1.2.1 Desktop UI (KeePass 2027 + CSP Strict)', () => {
+describe('AQ-Pass v1.2.2 Desktop UI (KeePass 2027 + CSP Strict)', () => {
   const fetchSpy = vi.fn();
 
   beforeEach(() => {
@@ -1242,5 +1244,212 @@ describe('AQ-Pass v1.2.1 Desktop UI (KeePass 2027 + CSP Strict)', () => {
     });
 
     expect(await screen.findByText('AQ-ERK-v1-CREATE-MFA-KEY')).toBeInTheDocument();
+  });
+
+  it('14. ADR-005 UnlockScreen: has_local_mfa_enrollment=false mostra avviso, pre-seleziona pairing, invia authorizeThisDevice=true e azzera erkInput subito', async () => {
+    const testErk = 'AQ-ERK-v1-ABCD-EFGH-IJKL-MNOP';
+    openDialogMock.mockResolvedValueOnce('C:\\OneDrive\\Vaults\\shared.aqp');
+
+    let currentStatus = makeStatus({ unlocked: false });
+    let resolveRecover!: (value: VaultStatus) => void;
+    const recoverDeferred = new Promise<VaultStatus>((resolve) => {
+      resolveRecover = (next) => {
+        currentStatus = next;
+        resolve(next);
+      };
+    });
+
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'get_vault_status') return currentStatus;
+      if (cmd === 'inspect_vault_policy') {
+        return {
+          vault_id: 'v-shared-1',
+          format_version: 2,
+          requires_keyfile: false,
+          requires_totp: true,
+          has_local_mfa_enrollment: false,
+          requires_fido2: false,
+          has_erk_recovery: true,
+          memory_kib: 65536,
+          iterations: 3,
+          parallelism: 2,
+          has_remembered_keyfile: false,
+        };
+      }
+      if (cmd === 'recover_vault_with_erk') {
+        return recoverDeferred;
+      }
+      if (cmd === 'list_folders') return SAMPLE_FOLDERS;
+      if (cmd === 'list_entries_metadata') return SAMPLE_ENTRIES;
+      if (cmd === 'get_live_totp_codes') return [];
+      if (cmd === 'check_autolock') {
+        return { locked: false, reason: null, clipboard_cleared: false, clipboard_clear_failed: false };
+      }
+      return null;
+    });
+
+    render(<App />);
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Sfoglia...' }));
+
+    // Clear warning badge and notice on UnlockScreen
+    expect(await screen.findByText('PC non ancora autorizzato')).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        /PC non ancora autorizzato — usa la Chiave di Emergenza \(AQ-ERK-v1\) per associare questo PC/i,
+      ),
+    ).toBeInTheDocument();
+
+    // Zero-Secret check while vault is locked
+    expect(document.body.textContent ?? '').not.toContain('otpauth://');
+    expect(document.body.textContent ?? '').not.toContain(testErk);
+    expect(localStorage.length).toBe(0);
+
+    // Switch to ERK recovery mode via guided CTA
+    fireEvent.click(screen.getByRole('button', { name: /Associa questo PC con ERK/i }));
+
+    const pairCheckbox = (await screen.findByLabelText(
+      /Autorizza questo PC \(Multi-Device Pairing\)/i,
+    )) as HTMLInputElement;
+    expect(pairCheckbox.checked).toBe(true);
+
+    fireEvent.change(screen.getByLabelText(/Master Password/i), {
+      target: { value: 'SharedVaultMaster!2026' },
+    });
+    const erkInputEl = screen.getByLabelText(
+      /Emergency Recovery Key \(formato AQ-ERK-v1/i,
+    ) as HTMLInputElement;
+    fireEvent.change(erkInputEl, { target: { value: testErk } });
+
+    fireEvent.click(screen.getByRole('button', { name: /Ripristina e Sblocca con ERK/i }));
+
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('recover_vault_with_erk', {
+        vaultPath: 'C:\\OneDrive\\Vaults\\shared.aqp',
+        masterPassword: 'SharedVaultMaster!2026',
+        keyfileBytes: null,
+        emergencyRecoveryKey: testErk,
+        authorizeThisDevice: true,
+      });
+    });
+
+    // erkInput must be cleared immediately right after the call (even before promise resolves)
+    expect(erkInputEl.value).toBe('');
+    expect(localStorage.length).toBe(0);
+
+    resolveRecover(
+      makeStatus({
+        unlocked: true,
+        vault_id: 'v-shared-1',
+        vault_path: 'C:\\OneDrive\\Vaults\\shared.aqp',
+        has_totp_policy: true,
+        has_erk_recovery: true,
+        has_mfa_pairing_bundle: true,
+        device_paired: true,
+        mfa_protection_level: 'dpapi_user',
+        entry_count: SAMPLE_ENTRIES.length,
+        folder_count: SAMPLE_FOLDERS.length,
+      }),
+    );
+
+    expect(
+      await screen.findByText(/PC autorizzato con successo \(Multi-Device Pairing\)/i),
+    ).toBeInTheDocument();
+  });
+
+  it('15. ADR-005: sblocco ERK su vault v1.2.1 senza bundle, backfill da SecurityMfaModal e unpair locale', async () => {
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true);
+    openDialogMock.mockResolvedValueOnce('C:\\OneDrive\\Vaults\\legacy-v121.aqp');
+
+    let currentStatus = makeStatus({ unlocked: false });
+    const legacyErkStatus = makeStatus({
+      unlocked: true,
+      vault_id: 'v-legacy-121',
+      vault_path: 'C:\\OneDrive\\Vaults\\legacy-v121.aqp',
+      has_totp_policy: true,
+      has_erk_recovery: true,
+      has_mfa_pairing_bundle: false,
+      device_paired: false,
+      mfa_protection_level: 'dpapi_user',
+      entry_count: SAMPLE_ENTRIES.length,
+      folder_count: SAMPLE_FOLDERS.length,
+    });
+
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'get_vault_status') return currentStatus;
+      if (cmd === 'inspect_vault_policy') {
+        return {
+          vault_id: 'v-legacy-121',
+          format_version: 2,
+          requires_keyfile: false,
+          requires_totp: true,
+          has_local_mfa_enrollment: false,
+          requires_fido2: false,
+          has_erk_recovery: true,
+          memory_kib: 65536,
+          iterations: 3,
+          parallelism: 2,
+          has_remembered_keyfile: false,
+        };
+      }
+      if (cmd === 'recover_vault_with_erk') {
+        currentStatus = legacyErkStatus;
+        return currentStatus;
+      }
+      if (cmd === 'sync_mfa_pairing_bundle') {
+        currentStatus = { ...legacyErkStatus, has_mfa_pairing_bundle: true };
+        return currentStatus;
+      }
+      if (cmd === 'unpair_local_device_mfa') {
+        currentStatus = { ...legacyErkStatus, has_mfa_pairing_bundle: true, mfa_protection_level: null };
+        return currentStatus;
+      }
+      if (cmd === 'list_folders') return SAMPLE_FOLDERS;
+      if (cmd === 'list_entries_metadata') return SAMPLE_ENTRIES;
+      if (cmd === 'get_live_totp_codes') return [];
+      if (cmd === 'check_autolock') {
+        return { locked: false, reason: null, clipboard_cleared: false, clipboard_clear_failed: false };
+      }
+      return null;
+    });
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Sfoglia...' }));
+    fireEvent.click(await screen.findByRole('button', { name: /Associa questo PC con ERK/i }));
+
+    fireEvent.change(screen.getByLabelText(/Master Password/i), {
+      target: { value: 'LegacyMaster!2026' },
+    });
+    fireEvent.change(screen.getByLabelText(/Emergency Recovery Key/i), {
+      target: { value: 'AQ-ERK-v1-LEGACY-121-KEY' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Ripristina e Sblocca con ERK/i }));
+
+    expect(
+      await screen.findByText(/Sblocco di emergenza riuscito in sola sessione ERK/i),
+    ).toBeInTheDocument();
+
+    // Open Security & MFA modal -> verify v1.2.1 pairing status and backfill button
+    fireEvent.click(screen.getByRole('button', { name: /Sicurezza & MFA/i }));
+    const modal = screen.getByRole('dialog', { name: /Sicurezza Vault e MFA/i });
+    expect(within(modal).getByText('Multi-Device Pairing: Non preparato (v1.2.1)')).toBeInTheDocument();
+
+    fireEvent.click(
+      within(modal).getByRole('button', { name: /Prepara vault v1\.2\.1 per Multi-Device/i }),
+    );
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('sync_mfa_pairing_bundle');
+    });
+    expect(within(modal).getByText('Multi-Device Pairing: Attivo')).toBeInTheDocument();
+
+    // Unpair local PC only
+    fireEvent.click(
+      within(modal).getByRole('button', { name: /Rimuovi autorizzazione da questo PC/i }),
+    );
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('unpair_local_device_mfa', { vaultPath: null });
+    });
+    expect(confirmSpy).toHaveBeenCalled();
+    confirmSpy.mockRestore();
   });
 });

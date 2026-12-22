@@ -20,8 +20,8 @@ pub use format::{
 };
 pub use model::{
     AccountRecoveryCode, CustomField, EntryMetadata, EntrySecretView, EntrySource,
-    PasswordHistoryItem, PublicCustomField, RecoveryCodeUsedPolicy, VaultEntry, VaultFolder,
-    VaultPayload, SCHEMA_VERSION, SCHEMA_VERSION_V1, SCHEMA_VERSION_V2,
+    MfaPairingBundle, PasswordHistoryItem, PublicCustomField, RecoveryCodeUsedPolicy, VaultEntry,
+    VaultFolder, VaultPayload, SCHEMA_VERSION, SCHEMA_VERSION_V1, SCHEMA_VERSION_V2,
 };
 pub use session::{StagedRekey, VaultSession};
 
@@ -881,5 +881,54 @@ mod tests {
             session.commit_payload(bad_vid, [0u8; aq_crypto::NONCE_LEN]),
             Err(VaultError::VaultIdMismatch)
         ));
+    }
+
+    #[test]
+    fn adr005_mfa_pairing_bundle_roundtrip_zeroize_and_redacted_debug() {
+        use aq_mfa::{OtpAlgorithm, OtpSeed, TotpConfig};
+        use zeroize::Zeroize;
+
+        let seed_bytes = vec![0x42u8; 20];
+        let seed_hex = "42".repeat(20);
+        let totp_config =
+            TotpConfig::new(OtpSeed::new(seed_bytes).unwrap(), OtpAlgorithm::Sha1, 6, 30).unwrap();
+        let salt = [0xABu8; 32];
+        let hash1 = [0xCDu8; 32];
+        let mut bundle = MfaPairingBundle {
+            totp_config,
+            recovery_code_salt: salt,
+            recovery_code_hashes: vec![hash1],
+        };
+
+        // Redacted Debug must never expose seed hex or salt/hash bytes
+        let dbg = format!("{bundle:?}");
+        assert!(!dbg.contains(&seed_hex), "Debug leaked seed: {dbg}");
+        assert!(!dbg.contains("171"), "Debug leaked salt: {dbg}");
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(dbg.contains("recovery_code_hashes_count: 1"));
+
+        // Round-trip inside VaultPayload
+        let mut payload = VaultPayload::new(uuid::Uuid::new_v4());
+        payload.mfa_pairing_bundle = Some(bundle.clone());
+        let json = serde_json::to_string(&payload).unwrap();
+        let decoded: VaultPayload = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.mfa_pairing_bundle.as_ref(), Some(&bundle));
+
+        // Backward-compat: v1.2.1 JSON without mfa_pairing_bundle deserializes as None
+        let mut legacy_payload = VaultPayload::new(uuid::Uuid::new_v4());
+        legacy_payload.mfa_pairing_bundle = None;
+        let legacy_json = serde_json::to_string(&legacy_payload).unwrap();
+        assert!(!legacy_json.contains("mfa_pairing_bundle"));
+        let decoded_legacy: VaultPayload = serde_json::from_str(&legacy_json).unwrap();
+        assert!(decoded_legacy.mfa_pairing_bundle.is_none());
+
+        // Zeroize wipes bundle fields and clears VaultPayload.mfa_pairing_bundle
+        bundle.zeroize();
+        assert_eq!(bundle.recovery_code_salt, [0u8; 32]);
+        assert!(bundle.recovery_code_hashes.is_empty());
+
+        let mut payload_to_wipe = decoded;
+        payload_to_wipe.zeroize();
+        assert!(payload_to_wipe.mfa_pairing_bundle.is_none());
     }
 }

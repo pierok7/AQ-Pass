@@ -192,6 +192,7 @@ pub struct CoreState<B: ClipboardBackend> {
     pub shreddable_import_files: HashSet<PathBuf>,
     pub known_backup_dirs: HashSet<PathBuf>,
     pub unlocked_via_erk: bool,
+    pub last_erk_device_paired: bool,
     pub clipboard_clear_failed: bool,
 }
 
@@ -213,6 +214,7 @@ impl<B: ClipboardBackend> CoreState<B> {
             shreddable_import_files: HashSet::new(),
             known_backup_dirs: HashSet::new(),
             unlocked_via_erk: false,
+            last_erk_device_paired: false,
             clipboard_clear_failed: false,
         }
     }
@@ -230,6 +232,7 @@ impl<B: ClipboardBackend> CoreState<B> {
         self.pending_mfa_rotation = None;
         self.mfa_protection_level = None;
         self.unlocked_via_erk = false;
+        self.last_erk_device_paired = false;
         self.shreddable_import_files.clear();
 
         let (clipboard_cleared, clipboard_clear_failed) =
@@ -354,6 +357,8 @@ impl<B: ClipboardBackend> CoreState<B> {
                 recovery_code_used_policy,
                 vault_format_version,
                 has_erk_recovery,
+                has_mfa_pairing_bundle: session.has_mfa_pairing_bundle().unwrap_or(false),
+                device_paired: self.last_erk_device_paired,
                 last_lock_reason: self.last_lock_reason.clone(),
                 lock_reason: None,
                 clipboard_clear_failed: self.clipboard_clear_failed,
@@ -377,6 +382,8 @@ impl<B: ClipboardBackend> CoreState<B> {
                 recovery_code_used_policy: "mark_struck_through".to_owned(),
                 vault_format_version: None,
                 has_erk_recovery: false,
+                has_mfa_pairing_bundle: false,
+                device_paired: false,
                 last_lock_reason: self.last_lock_reason.clone(),
                 lock_reason: self.last_lock_reason.clone(),
                 clipboard_clear_failed: self.clipboard_clear_failed,

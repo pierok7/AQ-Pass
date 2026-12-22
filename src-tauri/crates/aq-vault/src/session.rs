@@ -212,6 +212,28 @@ impl VaultSession {
         new_erk_wrapped_pepper: Option<[u8; ERK_WRAPPED_PEPPER_LEN]>,
         new_hw_challenge_salt: Option<[u8; HW_CHALLENGE_SALT_LEN]>,
     ) -> Result<(StagedRekey, Vec<u8>), VaultError> {
+        let candidate_payload = self.state_ref()?.payload.clone();
+        self.rekey_preview_with_payload(
+            new_factors,
+            new_policy,
+            new_kdf_params,
+            new_erk_wrapped_pepper,
+            new_hw_challenge_salt,
+            candidate_payload,
+        )
+    }
+
+    /// Variant of [`Self::rekey_preview`] that seals an explicit `candidate_payload`
+    /// (e.g., updating `mfa_pairing_bundle` atomically inside the same AEAD rekey).
+    pub fn rekey_preview_with_payload(
+        &self,
+        new_factors: &UnlockFactors,
+        new_policy: FactorPolicyFlags,
+        new_kdf_params: KdfParams,
+        new_erk_wrapped_pepper: Option<[u8; ERK_WRAPPED_PEPPER_LEN]>,
+        new_hw_challenge_salt: Option<[u8; HW_CHALLENGE_SALT_LEN]>,
+        mut candidate_payload: VaultPayload,
+    ) -> Result<(StagedRekey, Vec<u8>), VaultError> {
         new_policy.validate()?;
         new_kdf_params.validate_for_runtime()?;
 
@@ -221,14 +243,13 @@ impl VaultSession {
             ));
         }
 
-        let (vault_id, existing_hw_salt, mut candidate_payload) = {
+        let (vault_id, existing_hw_salt) = {
             let state = self.state_ref()?;
-            (
-                state.header.vault_id,
-                state.header.hw_challenge_salt,
-                state.payload.clone(),
-            )
+            (state.header.vault_id, state.header.hw_challenge_salt)
         };
+        if candidate_payload.vault_id.as_bytes() != &vault_id {
+            return Err(VaultError::VaultIdMismatch);
+        }
 
         let new_kdf_salt = generate_random_bytes::<32>()?;
         let new_nonce = generate_random_bytes::<NONCE_LEN>()?;
@@ -321,6 +342,16 @@ impl VaultSession {
     /// Returns a cloned copy of the current decrypted payload for atomic staging workflows.
     pub fn clone_payload(&self) -> Result<VaultPayload, VaultError> {
         Ok(self.state_ref()?.payload.clone())
+    }
+
+    /// Returns whether the decrypted payload contains an ADR-005 `MfaPairingBundle`.
+    pub fn has_mfa_pairing_bundle(&self) -> Result<bool, VaultError> {
+        Ok(self.state_ref()?.payload.mfa_pairing_bundle.is_some())
+    }
+
+    /// Returns a cloned copy of the ADR-005 `MfaPairingBundle` from the decrypted payload, if present.
+    pub fn mfa_pairing_bundle(&self) -> Result<Option<crate::model::MfaPairingBundle>, VaultError> {
+        Ok(self.state_ref()?.payload.mfa_pairing_bundle.clone())
     }
 
     /// Seals `candidate_payload` with the session's current keys and a fresh nonce without

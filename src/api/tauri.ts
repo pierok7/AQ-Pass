@@ -86,7 +86,15 @@ export const api = {
     masterPassword: string;
     keyfileBytes: number[] | null;
     emergencyRecoveryKey: string;
-  }) => invoke<VaultStatus>('recover_vault_with_erk', params),
+    authorizeThisDevice?: boolean | null;
+  }) =>
+    invoke<VaultStatus>('recover_vault_with_erk', {
+      vaultPath: params.vaultPath,
+      masterPassword: params.masterPassword,
+      keyfileBytes: params.keyfileBytes,
+      emergencyRecoveryKey: params.emergencyRecoveryKey,
+      authorizeThisDevice: params.authorizeThisDevice ?? null,
+    }),
 
   generateKeyfileToPath: (targetPath: string) =>
     invoke<KeyfileGeneratedDto>('generate_keyfile_to_path', { targetPath }),
@@ -199,6 +207,11 @@ export const api = {
 
   copyLiveTotpToClipboard: (entryId: string) =>
     invoke<CopyResult>('copy_live_totp_to_clipboard', { entryId }),
+
+  syncMfaPairingBundle: () => invoke<VaultStatus>('sync_mfa_pairing_bundle'),
+
+  unpairLocalDeviceMfa: (vaultPath: string | null = null) =>
+    invoke<VaultStatus>('unpair_local_device_mfa', { vaultPath }),
 
   // === Import / Export (3 commands) ===
   previewImport: (params: {

@@ -1,6 +1,7 @@
 use std::fmt;
 
 use aq_crypto::SecretString;
+use aq_mfa::TotpConfig;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -341,6 +342,31 @@ impl fmt::Debug for EntrySecretView {
     }
 }
 
+/// Encrypted-at-rest MFA pairing bundle stored inside `VaultPayload` (ADR-005).
+///
+/// Enables authorized secondary devices (via `AQ-ERK-v1`) to reconstruct their local
+/// DPAPI `MfaEnrollmentRecord` without modifying the shared `.aqp` file.
+///
+/// Security invariants:
+/// - NEVER contains `os_mfa_pepper` (isolated in local DPAPI or `AQ-ERK-v1` header).
+/// - Implements `Zeroize`, `ZeroizeOnDrop`, and redacted `Debug`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+pub struct MfaPairingBundle {
+    pub totp_config: TotpConfig,
+    pub recovery_code_salt: [u8; 32],
+    pub recovery_code_hashes: Vec<[u8; 32]>,
+}
+
+impl fmt::Debug for MfaPairingBundle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MfaPairingBundle")
+            .field("totp_config", &REDACTED)
+            .field("recovery_code_salt", &REDACTED)
+            .field("recovery_code_hashes_count", &self.recovery_code_hashes.len())
+            .finish()
+    }
+}
+
 /// Top-level JSON payload schema v2 (backward-compatible with schema v1).
 /// `Debug` redacts all entry contents and memory is zeroized on drop.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -353,6 +379,8 @@ pub struct VaultPayload {
     pub entries: Vec<VaultEntry>,
     #[serde(default)]
     pub recovery_code_used_policy: RecoveryCodeUsedPolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mfa_pairing_bundle: Option<MfaPairingBundle>,
 }
 
 impl VaultPayload {
@@ -366,6 +394,7 @@ impl VaultPayload {
             folders: Vec::new(),
             entries: Vec::new(),
             recovery_code_used_policy: RecoveryCodeUsedPolicy::default(),
+            mfa_pairing_bundle: None,
         }
     }
     /// Returns `true` if this payload uses any Schema v2-only fields
@@ -389,6 +418,10 @@ impl Zeroize for VaultPayload {
             entry.zeroize();
         }
         self.entries.clear();
+        if let Some(ref mut bundle) = self.mfa_pairing_bundle {
+            bundle.zeroize();
+        }
+        self.mfa_pairing_bundle = None;
     }
 }
 
@@ -407,6 +440,7 @@ impl fmt::Debug for VaultPayload {
             .field("updated_at", &self.updated_at)
             .field("folders_count", &self.folders.len())
             .field("entries_count", &self.entries.len())
+            .field("has_mfa_pairing_bundle", &self.mfa_pairing_bundle.is_some())
             .finish()
     }
 }

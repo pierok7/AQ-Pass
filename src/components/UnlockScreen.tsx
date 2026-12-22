@@ -18,7 +18,10 @@ type UnlockMode = 'open' | 'create' | 'recover';
 interface UnlockScreenProps {
   theme: 'dark' | 'light';
   onToggleTheme: () => void;
-  onUnlocked: (status: VaultStatus) => void;
+  onUnlocked: (
+    status: VaultStatus,
+    meta?: { fromErk?: boolean; requestedPairing?: boolean },
+  ) => void;
   initialVaultPath: string | null;
   lockReason: string | null;
 }
@@ -109,6 +112,7 @@ export const UnlockScreen: React.FC<UnlockScreenProps> = ({
   const [useRecoveryCode, setUseRecoveryCode] = useState<boolean>(false);
   const [enableTotpMfa, setEnableTotpMfa] = useState<boolean>(false);
   const [erkInput, setErkInput] = useState<string>('');
+  const [authorizeThisDevice, setAuthorizeThisDevice] = useState<boolean>(false);
 
   const [createdMfaInfo, setCreatedMfaInfo] = useState<CreateVaultResponse | null>(null);
   const [pendingCreatePassword, setPendingCreatePassword] = useState<string>('');
@@ -128,6 +132,7 @@ export const UnlockScreen: React.FC<UnlockScreenProps> = ({
     try {
       const summary = await api.inspectVaultPolicy(trimmed);
       setPolicy(summary);
+      setAuthorizeThisDevice(Boolean(summary.requires_totp && !summary.has_local_mfa_enrollment));
       setOverrideRememberedKeyfile(false);
       setPickedKeyfilePath(null);
       setRememberKeyfilePath(false);
@@ -183,8 +188,14 @@ export const UnlockScreen: React.FC<UnlockScreenProps> = ({
     keyfile.clear();
     if (next === 'create') {
       setPolicy(null);
+      setAuthorizeThisDevice(false);
     } else if (vaultPath.trim()) {
+      setAuthorizeThisDevice(
+        next === 'recover' && Boolean(policy?.requires_totp && !policy?.has_local_mfa_enrollment),
+      );
       void inspectPolicy(vaultPath);
+    } else {
+      setAuthorizeThisDevice(false);
     }
   };
 
@@ -336,12 +347,17 @@ export const UnlockScreen: React.FC<UnlockScreenProps> = ({
           }
         }
       } else if (mode === 'recover') {
-        const status = await api.recoverVaultWithErk({
+        const requestedPairing = authorizeThisDevice;
+        const erkToSend = erkInput.trim();
+        const recoverPromise = api.recoverVaultWithErk({
           vaultPath: vaultPath.trim(),
           masterPassword,
           keyfileBytes: kfArray,
-          emergencyRecoveryKey: erkInput.trim(),
+          emergencyRecoveryKey: erkToSend,
+          authorizeThisDevice: requestedPairing,
         });
+        setErkInput('');
+        const status = await recoverPromise;
         if (rememberVaultPath) {
           persistRememberedVaultPath(vaultPath);
         } else {
@@ -350,7 +366,7 @@ export const UnlockScreen: React.FC<UnlockScreenProps> = ({
         setMasterPassword('');
         setErkInput('');
         keyfile.clear();
-        onUnlocked(status);
+        onUnlocked(status, { fromErk: true, requestedPairing });
       } else {
         const usingRememberedKeyfile = Boolean(
           policy?.has_remembered_keyfile && !overrideRememberedKeyfile,
@@ -756,8 +772,35 @@ export const UnlockScreen: React.FC<UnlockScreenProps> = ({
                     {policy.has_erk_recovery && (
                       <span className="pill pill-ok">ERK v2 disponibile</span>
                     )}
+                    {policy.requires_totp && !policy.has_local_mfa_enrollment && (
+                      <span className="pill pill-warn">PC non ancora autorizzato</span>
+                    )}
                   </div>
                 )}
+
+                {policy &&
+                  mode !== 'create' &&
+                  policy.requires_totp &&
+                  !policy.has_local_mfa_enrollment && (
+                    <div className="banner banner-warn stack-sm" role="status">
+                      <span>
+                        PC non ancora autorizzato — usa la Chiave di Emergenza (AQ-ERK-v1) per
+                        associare questo PC.
+                      </span>
+                      {mode === 'open' && (
+                        <div className="actions-row">
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-sm"
+                            onClick={() => switchMode('recover')}
+                            disabled={busy}
+                          >
+                            Associa questo PC con ERK
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
 
                 <div className="field-group">
                   <label htmlFor="master-password" className="field-label">
@@ -961,24 +1004,41 @@ export const UnlockScreen: React.FC<UnlockScreenProps> = ({
                 )}
 
                 {mode === 'recover' && (
-                  <div className="field-group">
-                    <label htmlFor="erk-input" className="field-label">
-                      Emergency Recovery Key (formato AQ-ERK-v1-...)
+                  <div className="stack-sm">
+                    <div className="field-group">
+                      <label htmlFor="erk-input" className="field-label">
+                        Emergency Recovery Key (formato AQ-ERK-v1-...)
+                      </label>
+                      <input
+                        id="erk-input"
+                        type="text"
+                        className="text-input mono-input"
+                        value={erkInput}
+                        onChange={(e) => setErkInput(e.target.value)}
+                        placeholder="AQ-ERK-v1-XXXX-XXXX-XXXX-..."
+                        autoComplete="off"
+                        spellCheck={false}
+                        disabled={busy}
+                      />
+                      <span className="muted-text">
+                        Consente lo sblocco portatile di un vault MFA v2 su un nuovo PC privo dello
+                        store DPAPI originale.
+                      </span>
+                    </div>
+
+                    <label className="checkbox-row">
+                      <input
+                        id="authorize-this-device"
+                        type="checkbox"
+                        checked={authorizeThisDevice}
+                        onChange={(e) => setAuthorizeThisDevice(e.target.checked)}
+                        disabled={busy}
+                      />
+                      <span>Autorizza questo PC (Multi-Device Pairing)</span>
                     </label>
-                    <input
-                      id="erk-input"
-                      type="text"
-                      className="text-input mono-input"
-                      value={erkInput}
-                      onChange={(e) => setErkInput(e.target.value)}
-                      placeholder="AQ-ERK-v1-XXXX-XXXX-XXXX-..."
-                      autoComplete="off"
-                      spellCheck={false}
-                      disabled={busy}
-                    />
                     <span className="muted-text">
-                      Consente lo sblocco portatile di un vault MFA v2 su un nuovo PC privo dello
-                      store DPAPI originale.
+                      Salva l&apos;autorizzazione MFA nel Windows DPAPI locale di questo PC senza
+                      modificare il file .aqp condiviso né invalidare gli altri PC.
                     </span>
                   </div>
                 )}
