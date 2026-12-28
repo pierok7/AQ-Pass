@@ -118,6 +118,10 @@ pub fn run() {
             commands::delete_entry,
             commands::add_entry_recovery_codes,
             commands::mark_entry_recovery_code_used,
+            commands::delete_entry_recovery_code,
+            commands::update_entry_recovery_code,
+            commands::restore_entry_recovery_code_unused,
+            commands::clear_entry_recovery_codes,
             commands::set_recovery_code_used_policy,
             commands::promote_chrome_entry_to_primary,
             // MFA & Integrated Offline TOTP Authenticator

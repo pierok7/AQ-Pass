@@ -1,0 +1,85 @@
+name: Build & Test Windows Portable (AQ-Pass)
+
+on:
+  push:
+    branches:
+      - 'adr-*'
+      - 'release/*'
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version label for release artifact (e.g. v1.3.0-rc1)'
+        required: true
+        type: string
+        default: 'v1.3.0-rc1'
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: 'src-tauri -> target'
+
+      - name: Determine build version
+        run: |
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            $ver = "${{ inputs.version }}"
+          } elseif ("${{ github.ref }}" -like "refs/tags/v*") {
+            $ver = "${{ github.ref_name }}"
+          } else {
+            $ver = "v1.3.0-rc1"
+          }
+          if (-not $ver.StartsWith("v")) {
+            $ver = "v$ver"
+          }
+          Write-Output "BUILD_VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Install frontend dependencies & run static checks
+        run: |
+          npm ci
+          npx tsc --noEmit
+          npm audit --omit=dev
+
+      - name: Build & test Windows portable binary
+        run: |
+          .\scripts\build-release.ps1 -Version $env:BUILD_VERSION -SkipSmokeTest
+
+      - name: Verify zero HTTP/telemetry/updater crates
+        run: |
+          $tree = & cargo tree --manifest-path src-tauri/Cargo.toml --features custom-protocol -e normal | Out-String
+          $forbidden = @('reqwest', 'ureq', 'hyper', 'surf', 'isahc', 'tauri-plugin-updater', 'sentry')
+          foreach ($crate in $forbidden) {
+            if ($tree -match "(?m)\b$([regex]::Escape($crate))\s+v") {
+              throw "Forbidden network/telemetry crate detected in dependency tree: $crate"
+            }
+          }
+          Write-Host "Dependency audit PASS: zero HTTP/telemetry/updater crates."
+
+      - name: Upload Windows portable artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: aq-pass-windows-${{ env.BUILD_VERSION }}
+          path: releases/${{ env.BUILD_VERSION }}/
+          if-no-files-found: error

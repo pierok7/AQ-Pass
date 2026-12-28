@@ -14,7 +14,8 @@ pub mod restore;
 pub mod rollback;
 
 pub use atomic::{
-    atomic_write_file, read_regular_capped, sha256_file_hex, sha256_hex, write_new_file_strict,
+    atomic_write_file, is_allowed_cloud_reparse_tag, is_disallowed_reparse_or_symlink,
+    read_regular_capped, sha256_file_hex, sha256_hex, write_new_file_strict,
     MAX_CHECKSUM_FILE_BYTES, MAX_MANIFEST_FILE_BYTES, MAX_VAULT_FILE_BYTES,
 };
 pub use error::BackupError;

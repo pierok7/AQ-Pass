@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { api } from '../api/tauri';
 import type {
   CustomFieldDto,
@@ -6,6 +6,8 @@ import type {
   SaveEntryInput,
   VaultFolder,
 } from '../types';
+import { parseRecoveryCodesText } from '../utils/recoveryCodes';
+import { RecoveryCodesPreview } from './RecoveryCodesPreview';
 import { PasswordStrengthMeter } from './RevealCountdown';
 
 const MAX_QR_IMAGE_BYTES = 10 * 1024 * 1024; // 10 MiB
@@ -48,6 +50,11 @@ export const EntryEditorForm: React.FC<EntryEditorFormProps> = ({
   const [qrSourcePath, setQrSourcePath] = useState<string | null>(null);
   const [decodedQr, setDecodedQr] = useState<DecodedQrTotpDto | null>(null);
   const [draggingQr, setDraggingQr] = useState(false);
+
+  const parsedPendingRecoveryCodes = useMemo(
+    () => parseRecoveryCodesText(pendingRecoveryCodes),
+    [pendingRecoveryCodes],
+  );
   const [qrBusy, setQrBusy] = useState(false);
   const [shredNotice, setShredNotice] = useState<string | null>(null);
 
@@ -541,6 +548,7 @@ export const EntryEditorForm: React.FC<EntryEditorFormProps> = ({
             spellCheck={false}
             disabled={busy}
           />
+          <RecoveryCodesPreview codes={parsedPendingRecoveryCodes} />
         </div>
       </div>
 

@@ -516,6 +516,138 @@ pub async fn mark_entry_recovery_code_used(
 }
 
 #[tauri::command]
+pub async fn delete_entry_recovery_code(
+    state: State<'_, AppState>,
+    entry_id: String,
+    code_id: String,
+) -> Result<(), String> {
+    let entry_uuid = Uuid::parse_str(entry_id.trim()).map_err(|_| "ID voce non valido".to_owned())?;
+    let code_uuid =
+        Uuid::parse_str(code_id.trim()).map_err(|_| "ID codice recupero non valido".to_owned())?;
+
+    stage_and_persist_async(&state, move |payload| {
+        let entry = payload
+            .entries
+            .iter_mut()
+            .find(|e| e.id == entry_uuid)
+            .ok_or_else(|| format!("Voce non trovata: {entry_uuid}"))?;
+        let pos = entry
+            .mfa_recovery_codes
+            .iter()
+            .position(|c| c.id == code_uuid)
+            .ok_or_else(|| format!("Codice di recupero non trovato: {code_uuid}"))?;
+
+        let mut removed = entry.mfa_recovery_codes.remove(pos);
+        removed.code.zeroize();
+        removed.zeroize();
+        let now = Utc::now();
+        entry.updated_at = now;
+        payload.updated_at = now;
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn update_entry_recovery_code(
+    state: State<'_, AppState>,
+    entry_id: String,
+    code_id: String,
+    mut new_code: String,
+) -> Result<(), String> {
+    let entry_uuid = Uuid::parse_str(entry_id.trim()).map_err(|_| "ID voce non valido".to_owned())?;
+    let code_uuid =
+        Uuid::parse_str(code_id.trim()).map_err(|_| "ID codice recupero non valido".to_owned())?;
+    let trimmed = new_code.trim().to_owned();
+    new_code.zeroize();
+    if trimmed.is_empty() {
+        return Err("Inserire un codice di recupero valido".to_owned());
+    }
+    let secret_code = SecretString::from(trimmed);
+
+    stage_and_persist_async(&state, move |payload| {
+        let entry = payload
+            .entries
+            .iter_mut()
+            .find(|e| e.id == entry_uuid)
+            .ok_or_else(|| format!("Voce non trovata: {entry_uuid}"))?;
+        let pos = entry
+            .mfa_recovery_codes
+            .iter()
+            .position(|c| c.id == code_uuid)
+            .ok_or_else(|| format!("Codice di recupero non trovato: {code_uuid}"))?;
+
+        let mut old = std::mem::replace(&mut entry.mfa_recovery_codes[pos].code, secret_code);
+        old.zeroize();
+        let now = Utc::now();
+        entry.updated_at = now;
+        payload.updated_at = now;
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn restore_entry_recovery_code_unused(
+    state: State<'_, AppState>,
+    entry_id: String,
+    code_id: String,
+) -> Result<(), String> {
+    let entry_uuid = Uuid::parse_str(entry_id.trim()).map_err(|_| "ID voce non valido".to_owned())?;
+    let code_uuid =
+        Uuid::parse_str(code_id.trim()).map_err(|_| "ID codice recupero non valido".to_owned())?;
+
+    stage_and_persist_async(&state, move |payload| {
+        let entry = payload
+            .entries
+            .iter_mut()
+            .find(|e| e.id == entry_uuid)
+            .ok_or_else(|| format!("Voce non trovata: {entry_uuid}"))?;
+        let pos = entry
+            .mfa_recovery_codes
+            .iter()
+            .position(|c| c.id == code_uuid)
+            .ok_or_else(|| format!("Codice di recupero non trovato: {code_uuid}"))?;
+
+        entry.mfa_recovery_codes[pos].used_at = None;
+        let now = Utc::now();
+        entry.updated_at = now;
+        payload.updated_at = now;
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn clear_entry_recovery_codes(
+    state: State<'_, AppState>,
+    entry_id: String,
+) -> Result<usize, String> {
+    let entry_uuid = Uuid::parse_str(entry_id.trim()).map_err(|_| "ID voce non valido".to_owned())?;
+
+    stage_and_persist_async(&state, move |payload| {
+        let entry = payload
+            .entries
+            .iter_mut()
+            .find(|e| e.id == entry_uuid)
+            .ok_or_else(|| format!("Voce non trovata: {entry_uuid}"))?;
+
+        let count = entry.mfa_recovery_codes.len();
+        if count > 0 {
+            for mut rc in entry.mfa_recovery_codes.drain(..) {
+                rc.code.zeroize();
+                rc.zeroize();
+            }
+            let now = Utc::now();
+            entry.updated_at = now;
+            payload.updated_at = now;
+        }
+        Ok(count)
+    })
+    .await
+}
+
+#[tauri::command]
 pub async fn set_recovery_code_used_policy(
     state: State<'_, AppState>,
     policy: String,
