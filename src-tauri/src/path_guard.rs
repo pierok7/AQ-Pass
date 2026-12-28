@@ -13,6 +13,7 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
+use aq_backup::is_disallowed_reparse_or_symlink;
 use zeroize::Zeroizing;
 
 pub const MAX_HEADER_READ_BYTES: u64 = 512;
@@ -59,21 +60,6 @@ fn is_windows_reserved_name(component: &str) -> bool {
         .any(|reserved| stem.eq_ignore_ascii_case(reserved))
 }
 
-fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return true;
-        }
-    }
-    false
-}
-
 fn check_no_symlinks_in_ancestors(path: &Path) -> Result<(), String> {
     let mut current = PathBuf::new();
     for comp in path.components() {
@@ -84,7 +70,7 @@ fn check_no_symlinks_in_ancestors(path: &Path) -> Result<(), String> {
         }
         match fs::symlink_metadata(&current) {
             Ok(meta) => {
-                if is_symlink_or_reparse(&meta) {
+                if is_disallowed_reparse_or_symlink(&current, &meta) {
                     return Err(
                         "Percorso rifiutato: collegamenti simbolici o reparse point non sono consentiti"
                             .to_owned(),
@@ -189,7 +175,7 @@ pub fn validate_local_path(raw: &str, policy: PathPolicy) -> Result<PathBuf, Str
             check_extension_allowlist(&path, &["aqp"])?;
             let meta = fs::symlink_metadata(&path)
                 .map_err(|e| format!("File vault .aqp non accessibile: {e}"))?;
-            if is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
+            if is_disallowed_reparse_or_symlink(&path, &meta) || !meta.file_type().is_file() {
                 return Err("Il percorso del vault deve essere un file regolare".to_owned());
             }
         }
@@ -203,7 +189,7 @@ pub fn validate_local_path(raw: &str, policy: PathPolicy) -> Result<PathBuf, Str
         }
         PathPolicy::BackupDir => {
             if let Ok(meta) = fs::symlink_metadata(&path) {
-                if is_symlink_or_reparse(&meta) || !meta.file_type().is_dir() {
+                if is_disallowed_reparse_or_symlink(&path, &meta) || !meta.file_type().is_dir() {
                     return Err("Il percorso di backup deve essere una cartella locale".to_owned());
                 }
             }
@@ -211,7 +197,7 @@ pub fn validate_local_path(raw: &str, policy: PathPolicy) -> Result<PathBuf, Str
         PathPolicy::ExportFile => {
             check_extension_allowlist(&path, &["aqp", "aqbackup", "kdbx"])?;
             if let Ok(meta) = fs::symlink_metadata(&path) {
-                if is_symlink_or_reparse(&meta) || meta.file_type().is_dir() {
+                if is_disallowed_reparse_or_symlink(&path, &meta) || meta.file_type().is_dir() {
                     return Err(
                         "Il percorso di export deve essere un file regolare non simbolico"
                             .to_owned(),
@@ -228,7 +214,7 @@ pub fn validate_local_path(raw: &str, policy: PathPolicy) -> Result<PathBuf, Str
             )?;
             let meta = fs::symlink_metadata(&path)
                 .map_err(|e| format!("File non accessibile: {e}"))?;
-            if is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
+            if is_disallowed_reparse_or_symlink(&path, &meta) || !meta.file_type().is_file() {
                 return Err("Il percorso selezionato deve essere un file regolare".to_owned());
             }
         }
@@ -244,7 +230,7 @@ pub fn validate_local_path(raw: &str, policy: PathPolicy) -> Result<PathBuf, Str
             check_extension_allowlist(&path, &["keyx", "key", "bin"])?;
             let meta = fs::symlink_metadata(&path)
                 .map_err(|e| format!("File keyfile non accessibile: {e}"))?;
-            if is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
+            if is_disallowed_reparse_or_symlink(&path, &meta) || !meta.file_type().is_file() {
                 return Err("Il percorso del keyfile deve essere un file regolare".to_owned());
             }
         }
@@ -306,7 +292,7 @@ pub fn validate_export_path(
 pub fn read_capped_file(path: &Path, max_bytes: u64) -> Result<Zeroizing<Vec<u8>>, String> {
     let meta =
         fs::symlink_metadata(path).map_err(|e| format!("Impossibile leggere metadati file: {e}"))?;
-    if is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
+    if is_disallowed_reparse_or_symlink(path, &meta) || !meta.file_type().is_file() {
         return Err("Lettura rifiutata: il target non è un file regolare".to_owned());
     }
     if meta.len() > max_bytes {
@@ -339,7 +325,7 @@ pub fn read_capped_file(path: &Path, max_bytes: u64) -> Result<Zeroizing<Vec<u8>
 pub fn read_header_prefix(path: &Path) -> Result<Zeroizing<Vec<u8>>, String> {
     let meta =
         fs::symlink_metadata(path).map_err(|e| format!("Impossibile leggere metadati file: {e}"))?;
-    if is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
+    if is_disallowed_reparse_or_symlink(path, &meta) || !meta.file_type().is_file() {
         return Err("Lettura rifiutata: il target non è un file regolare".to_owned());
     }
     let file = File::open(path).map_err(|e| format!("Impossibile aprire il vault: {e}"))?;

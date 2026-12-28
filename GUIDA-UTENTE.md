@@ -1,4 +1,4 @@
-# Guida Utente — AQ-Pass (`v1.2.2`)
+# Guida Utente — AQ-Pass (`v1.3.0`)
 
 Benvenuto in **AQ-Pass**, il password manager desktop **100% offline e locale** per uso personale e familiare.
 Non esiste alcun account cloud, nessun server esterno e nessuna telemetria: i tuoi dati restano sempre e solo sotto il tuo controllo.
@@ -36,7 +36,7 @@ In AQ-Pass non ti registri a un servizio online: crei un **Vault cifrato** (un f
 
 Ogni volta che apri AQ-Pass:
 - **File Vault (`.aqp`):** seleziona il tuo file `.aqp`. Puoi attivare l'opzione **"Ricorda percorso file vault (.aqp)"** (disattivata di default) per non doverlo riselezionare ogni volta.
-- **Keyfile:** se il vault lo richiede, trascina il file o selezionalo. Puoi attivare **"Ricorda percorso Keyfile (protetto)"** (disattivata di default): il percorso viene cifrato localmente con **Windows DPAPI** e a schermo bloccato vedrai solo il badge `Keyfile memorizzato (protetto)` con i pulsanti **Cambia** o **Dimentica**.
+- **Keyfile:** se il vault lo richiede, puoi trascinare il file oppure cliccare **`Seleziona da disco...`**. **Nota:** l'opzione **"Ricorda percorso Keyfile (protetto)"** (disattivata di default) compare **quando usi `Seleziona da disco...`** (oppure a vault aperto dentro *Sicurezza & MFA*), perché il trascinamento/caricamento in RAM non espone il percorso del file. Il percorso viene cifrato localmente con **Windows DPAPI** e a schermo bloccato vedrai solo il badge `Keyfile memorizzato (protetto)` con i pulsanti **Cambia** o **Dimentica**.
 - **Master Password** (e codice **TOTP** a 6 cifre, se hai attivato la 2FA sul vault).
 - **Nuovo PC con vault condiviso e 2FA attiva:** se il vault richiede la 2FA ma questo PC non è ancora stato autorizzato, vedrai l'avviso **`PC non ancora autorizzato — usa la Chiave di Emergenza (AQ-ERK-v1) per associare questo PC`** con il pulsante rapido per associarlo una tantum (vedi Sezione 6).
 
@@ -52,7 +52,7 @@ Una volta sbloccato il vault:
   - Puoi aggiungere il segreto TOTP di un sito caricando l'immagine del QR Code da file locale o incollandola (`Ctrl+V` / drag-and-drop) — tutto decodificato offline, con possibilità di distruzione sicura (*shred*) del file immagine originale.
   - Nella scheda della voce vedi il codice TOTP a 6 cifre in tempo reale con conto alla rovescia.
   - Il pulsante **Mostra QR Code** (nascosto di default) ti permette di visualizzare il QR Code su richiesta per trasferire l'autenticatore su un nuovo smartphone.
-  - Puoi salvare i **Codici di recupero** del sito e marcarli come usati (AQ-Pass ti avvisa quando ne restano `<= 2`).
+  - Puoi salvare i **Codici di recupero** del sito incollando sia un codice per riga sia elenchi multi-colonna/numerati (es. copia-incolla a 2 colonne di Google/Microsoft): AQ-Pass li separa automaticamente mostrandoti un'**anteprima live** prima del salvataggio. Dal cassetto della voce puoi **Modificare**, **Eliminare** (anche se già usati), **Ripristinare** o **Svuotare tutti** i codici e ricevere un avviso quando ne restano `<= 2`.
 
 ---
 

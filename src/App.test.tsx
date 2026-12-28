@@ -1586,4 +1586,226 @@ describe('AQ-Pass v1.2.2 Desktop UI (KeePass 2027 + CSP Strict)', () => {
     expect(invokeMock).not.toHaveBeenCalledWith('sync_mfa_pairing_bundle');
     expect(invokeMock).not.toHaveBeenCalledWith('unpair_local_device_mfa', expect.anything());
   });
+
+  it('17. ADR-006 Item 6.2: parser multi-colonna/numerato e anteprima live in EntryEditorForm e nel drawer rapido', async () => {
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'get_vault_status') {
+        return makeStatus({ unlocked: true, vault_id: 'v-1', entry_count: 2 });
+      }
+      if (cmd === 'list_folders') return SAMPLE_FOLDERS;
+      if (cmd === 'list_entries_metadata') return SAMPLE_ENTRIES;
+      if (cmd === 'get_live_totp_codes') return [];
+      if (cmd === 'reveal_entry_secret') {
+        return {
+          id: 'entry-primary-1',
+          password: 'Synthetic!Password1',
+          notes: '',
+          totp_uri: null,
+          current_totp_code: null,
+          totp_remaining_secs: null,
+          custom_fields: [],
+          password_history_count: 0,
+          mfa_recovery_codes: [{ id: 'rc-1', code: 'AAAA-1111', used_at: null }],
+        };
+      }
+      if (cmd === 'add_entry_recovery_codes') {
+        return ['rc-2', 'rc-3'];
+      }
+      if (cmd === 'check_autolock') {
+        return { locked: false, reason: null, clipboard_cleared: false, clipboard_clear_failed: false };
+      }
+      return null;
+    });
+
+    const { container } = render(<App />);
+
+    // 1. Anteprima live nel drawer rapido di VaultDashboard
+    fireEvent.click(await screen.findByRole('option', { name: /GitHub Enterprise/i }));
+    fireEvent.click(screen.getByRole('button', { name: 'Mostra codici di recupero' }));
+    const quickTextarea = await screen.findByLabelText(/Aggiungi codici di recupero/i);
+
+    fireEvent.change(quickTextarea, { target: { value: '1. 1111 2222' } });
+    expect(
+      screen.getByText('Rilevato 1 codice di recupero pronto per il salvataggio'),
+    ).toBeInTheDocument();
+    expect(screen.getByText('1111 2222')).toBeInTheDocument();
+
+    fireEvent.change(quickTextarea, {
+      target: { value: '1. 1111 2222\t\t 6. 6666 7777' },
+    });
+    expect(
+      screen.getByText('Rilevati 2 codici di recupero pronti per il salvataggio'),
+    ).toBeInTheDocument();
+    expect(screen.getByText('1111 2222')).toBeInTheDocument();
+    expect(screen.getByText('6666 7777')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Aggiungi codici' }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('add_entry_recovery_codes', {
+        entryId: 'entry-primary-1',
+        codes: ['1111 2222', '6666 7777'],
+      });
+    });
+
+    // 2. Anteprima live in EntryEditorForm
+    fireEvent.click(screen.getByRole('button', { name: '+ Nuova Voce' }));
+    const editorTextarea = await screen.findByLabelText(/Codici di recupero 2FA da aggiungere/i);
+    fireEvent.change(editorTextarea, {
+      target: { value: '1) AAAA-1111    2) BBBB-2222\n- CCCC-3333' },
+    });
+    expect(
+      screen.getByText('Rilevati 3 codici di recupero pronti per il salvataggio'),
+    ).toBeInTheDocument();
+    expect(screen.getByText('AAAA-1111')).toBeInTheDocument();
+    expect(screen.getByText('BBBB-2222')).toBeInTheDocument();
+    expect(screen.getByText('CCCC-3333')).toBeInTheDocument();
+    expect(container.querySelectorAll('[style]').length).toBe(0);
+  });
+
+  it('18. ADR-006 Item 6.1: gestione completa codici di recupero nel drawer (Elimina su attivo/usato, Modifica inline, Ripristina, Svuota tutti)', async () => {
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true);
+    let currentPolicy: 'mark_struck_through' | 'delete_permanently' = 'mark_struck_through';
+    let mockCodes = [
+      { id: 'rc-active', code: 'AAAA-1111', used_at: null as string | null },
+      { id: 'rc-used', code: 'BBBB-2222', used_at: '2026-12-20T10:00:00Z' as string | null },
+    ];
+
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === 'get_vault_status') {
+        return makeStatus({
+          unlocked: true,
+          vault_id: 'v-1',
+          entry_count: 2,
+          recovery_code_used_policy: currentPolicy,
+        });
+      }
+      if (cmd === 'list_folders') return SAMPLE_FOLDERS;
+      if (cmd === 'list_entries_metadata') return SAMPLE_ENTRIES;
+      if (cmd === 'get_live_totp_codes') return [];
+      if (cmd === 'reveal_entry_secret') {
+        return {
+          id: 'entry-primary-1',
+          password: 'Synthetic!Password1',
+          notes: '',
+          totp_uri: null,
+          current_totp_code: null,
+          totp_remaining_secs: null,
+          custom_fields: [],
+          password_history_count: 0,
+          mfa_recovery_codes: mockCodes.map((c) => ({ ...c })),
+        };
+      }
+      if (cmd === 'update_entry_recovery_code') {
+        mockCodes = mockCodes.map((c) =>
+          c.id === args?.codeId ? { ...c, code: String(args?.newCode ?? '') } : c,
+        );
+        return null;
+      }
+      if (cmd === 'restore_entry_recovery_code_unused') {
+        mockCodes = mockCodes.map((c) => (c.id === args?.codeId ? { ...c, used_at: null } : c));
+        return null;
+      }
+      if (cmd === 'delete_entry_recovery_code') {
+        mockCodes = mockCodes.filter((c) => c.id !== args?.codeId);
+        return null;
+      }
+      if (cmd === 'clear_entry_recovery_codes') {
+        const count = mockCodes.length;
+        mockCodes = [];
+        return count;
+      }
+      if (cmd === 'set_recovery_code_used_policy') {
+        currentPolicy = (args?.policy as typeof currentPolicy) ?? currentPolicy;
+        return makeStatus({
+          unlocked: true,
+          vault_id: 'v-1',
+          entry_count: 2,
+          recovery_code_used_policy: currentPolicy,
+        });
+      }
+      if (cmd === 'check_autolock') {
+        return { locked: false, reason: null, clipboard_cleared: false, clipboard_clear_failed: false };
+      }
+      return null;
+    });
+
+    const { container } = render(<App />);
+
+    fireEvent.click(await screen.findByRole('option', { name: /GitHub Enterprise/i }));
+    fireEvent.click(screen.getByRole('button', { name: 'Mostra codici di recupero' }));
+    expect(await screen.findByText('AAAA-1111')).toBeInTheDocument();
+
+    const drawer = container.querySelector('.recovery-drawer') as HTMLElement;
+    expect(drawer).not.toBeNull();
+
+    // Elimina visibile su entrambi (attivo e usato) anche con policy mark_struck_through
+    expect(within(drawer).getAllByRole('button', { name: 'Elimina' })).toHaveLength(2);
+
+    // Verifica indipendenza da RecoveryCodeUsedPolicy (delete_permanently)
+    fireEvent.change(screen.getByLabelText(/Policy codice usato/i), {
+      target: { value: 'delete_permanently' },
+    });
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('set_recovery_code_used_policy', {
+        policy: 'delete_permanently',
+      });
+    });
+    expect(within(drawer).getAllByRole('button', { name: 'Elimina' })).toHaveLength(2);
+
+    // Modifica inline sul codice attivo
+    const activeRow = within(drawer).getByText('AAAA-1111').closest('li') as HTMLElement;
+    fireEvent.click(within(activeRow).getByRole('button', { name: 'Modifica' }));
+    const editInput = within(drawer).getByLabelText('Modifica codice di recupero') as HTMLInputElement;
+    expect(editInput.value).toBe('AAAA-1111');
+
+    // Validazione non vuoto: Salva disabilitato se input vuoto
+    fireEvent.change(editInput, { target: { value: '   ' } });
+    expect(within(drawer).getByRole('button', { name: 'Salva' })).toBeDisabled();
+
+    fireEvent.change(editInput, { target: { value: '1111 2222' } });
+    fireEvent.click(within(drawer).getByRole('button', { name: 'Salva' }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('update_entry_recovery_code', {
+        entryId: 'entry-primary-1',
+        codeId: 'rc-active',
+        newCode: '1111 2222',
+      });
+    });
+    expect(await within(drawer).findByText('1111 2222')).toBeInTheDocument();
+
+    // Ripristina sul codice già marcato Usato
+    const usedRow = within(drawer).getByText('BBBB-2222').closest('li') as HTMLElement;
+    expect(within(usedRow).getByRole('button', { name: 'Elimina' })).toBeInTheDocument();
+    fireEvent.click(within(usedRow).getByRole('button', { name: 'Ripristina' }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('restore_entry_recovery_code_unused', {
+        entryId: 'entry-primary-1',
+        codeId: 'rc-used',
+      });
+    });
+
+    // Elimina singolo codice con conferma esplicita
+    const restoredRow = within(drawer).getByText('BBBB-2222').closest('li') as HTMLElement;
+    fireEvent.click(within(restoredRow).getByRole('button', { name: 'Elimina' }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('delete_entry_recovery_code', {
+        entryId: 'entry-primary-1',
+        codeId: 'rc-used',
+      });
+    });
+    expect(confirmSpy).toHaveBeenCalled();
+
+    // Svuota tutti con conferma esplicita
+    fireEvent.click(within(drawer).getByRole('button', { name: 'Svuota tutti' }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('clear_entry_recovery_codes', {
+        entryId: 'entry-primary-1',
+      });
+    });
+    expect(
+      await within(drawer).findByText(/Nessun codice di recupero salvato per questa voce\./i),
+    ).toBeInTheDocument();
+    expect(container.querySelectorAll('[style]').length).toBe(0);
+    confirmSpy.mockRestore();
+  });
 });

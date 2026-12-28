@@ -717,6 +717,124 @@ impl VaultSession {
         Ok(())
     }
 
+    /// Removes a single MFA recovery code from an entry (active or already used)
+    /// and explicitly zeroizes the removed secret.
+    pub fn delete_recovery_code(
+        &mut self,
+        entry_id: Uuid,
+        code_id: Uuid,
+    ) -> Result<(), VaultError> {
+        let state = self.state_mut()?;
+        let entry = state
+            .payload
+            .entries
+            .iter_mut()
+            .find(|e| e.id == entry_id)
+            .ok_or(VaultError::EntryNotFound(entry_id))?;
+
+        let pos = entry
+            .mfa_recovery_codes
+            .iter()
+            .position(|c| c.id == code_id)
+            .ok_or(VaultError::RecoveryCodeNotFound(code_id))?;
+
+        let mut removed = entry.mfa_recovery_codes.remove(pos);
+        removed.code.zeroize();
+        removed.zeroize();
+        let now = Utc::now();
+        entry.updated_at = now;
+        state.payload.updated_at = now;
+        Ok(())
+    }
+
+    /// Updates the secret value of an existing MFA recovery code, rejecting empty/whitespace
+    /// values and explicitly zeroizing both the old secret and any rejected input.
+    pub fn update_recovery_code(
+        &mut self,
+        entry_id: Uuid,
+        code_id: Uuid,
+        mut new_code: SecretString,
+    ) -> Result<(), VaultError> {
+        let trimmed = new_code.expose_secret().trim().to_owned();
+        new_code.zeroize();
+        if trimmed.is_empty() {
+            return Err(VaultError::EmptyRecoveryCode);
+        }
+        let replacement = SecretString::from(trimmed);
+
+        let state = self.state_mut()?;
+        let entry = state
+            .payload
+            .entries
+            .iter_mut()
+            .find(|e| e.id == entry_id)
+            .ok_or(VaultError::EntryNotFound(entry_id))?;
+
+        let pos = entry
+            .mfa_recovery_codes
+            .iter()
+            .position(|c| c.id == code_id)
+            .ok_or(VaultError::RecoveryCodeNotFound(code_id))?;
+
+        let mut old = std::mem::replace(&mut entry.mfa_recovery_codes[pos].code, replacement);
+        old.zeroize();
+        let now = Utc::now();
+        entry.updated_at = now;
+        state.payload.updated_at = now;
+        Ok(())
+    }
+
+    /// Restores a previously marked-as-used MFA recovery code back to unused (`used_at = None`).
+    pub fn restore_recovery_code_unused(
+        &mut self,
+        entry_id: Uuid,
+        code_id: Uuid,
+    ) -> Result<(), VaultError> {
+        let state = self.state_mut()?;
+        let entry = state
+            .payload
+            .entries
+            .iter_mut()
+            .find(|e| e.id == entry_id)
+            .ok_or(VaultError::EntryNotFound(entry_id))?;
+
+        let pos = entry
+            .mfa_recovery_codes
+            .iter()
+            .position(|c| c.id == code_id)
+            .ok_or(VaultError::RecoveryCodeNotFound(code_id))?;
+
+        entry.mfa_recovery_codes[pos].used_at = None;
+        let now = Utc::now();
+        entry.updated_at = now;
+        state.payload.updated_at = now;
+        Ok(())
+    }
+
+    /// Removes and explicitly zeroizes all MFA recovery codes on an entry,
+    /// returning the number of codes removed.
+    pub fn clear_recovery_codes(&mut self, entry_id: Uuid) -> Result<usize, VaultError> {
+        let state = self.state_mut()?;
+        let entry = state
+            .payload
+            .entries
+            .iter_mut()
+            .find(|e| e.id == entry_id)
+            .ok_or(VaultError::EntryNotFound(entry_id))?;
+
+        let count = entry.mfa_recovery_codes.len();
+        if count > 0 {
+            for mut rc in entry.mfa_recovery_codes.drain(..) {
+                rc.code.zeroize();
+                rc.zeroize();
+            }
+            let now = Utc::now();
+            entry.updated_at = now;
+            state.payload.updated_at = now;
+        }
+        Ok(count)
+    }
+
     /// Promotes an entry from `EntrySource::ChromeProfile { .. }` to `EntrySource::Primary`.
     pub fn promote_entry_to_primary(&mut self, entry_id: Uuid) -> Result<(), VaultError> {
         let state = self.state_mut()?;
@@ -754,5 +872,127 @@ impl fmt::Debug for VaultSession {
         f.debug_struct("VaultSession")
             .field("unlocked", &self.is_unlocked())
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_session_with_entry_and_totp() -> (VaultSession, Uuid) {
+        let policy = FactorPolicyFlags::from_bits(FactorPolicyFlags::PASSWORD).unwrap();
+        let factors = UnlockFactors::with_password("rc-crud-test-pw");
+        let mut session =
+            VaultSession::create_new(&factors, policy, KdfParams::for_testing()).unwrap();
+        let mut entry = VaultEntry::new("Example", "user@example.com", "Secret!1");
+        entry.totp_uri = Some(SecretString::from(
+            "otpauth://totp/Example:user@example.com?secret=JBSWY3DPEHPK3PXP&issuer=Example",
+        ));
+        let entry_id = session.add_entry(entry).unwrap();
+        (session, entry_id)
+    }
+
+    #[test]
+    fn recovery_code_update_restore_delete_and_clear_preserve_totp_and_policy() {
+        let (mut session, entry_id) = test_session_with_entry_and_totp();
+        let expected_totp =
+            "otpauth://totp/Example:user@example.com?secret=JBSWY3DPEHPK3PXP&issuer=Example";
+
+        let ids = session
+            .add_recovery_codes(
+                entry_id,
+                vec![
+                    SecretString::from("RC-1111"),
+                    SecretString::from("RC-2222"),
+                    SecretString::from("RC-3333"),
+                ],
+            )
+            .unwrap();
+        assert_eq!(ids.len(), 3);
+        assert_eq!(
+            session.recovery_code_used_policy().unwrap(),
+            RecoveryCodeUsedPolicy::MarkStruckThrough
+        );
+
+        // Update trims surrounding whitespace and rejects empty/whitespace-only inputs.
+        session
+            .update_recovery_code(entry_id, ids[0], SecretString::from("  RC-1111-NEW  "))
+            .unwrap();
+        let err_empty =
+            session.update_recovery_code(entry_id, ids[0], SecretString::from("   \t  "));
+        assert!(matches!(err_empty, Err(VaultError::EmptyRecoveryCode)));
+        let err_missing_update =
+            session.update_recovery_code(entry_id, Uuid::new_v4(), SecretString::from("RC-XXXX"));
+        assert!(matches!(
+            err_missing_update,
+            Err(VaultError::RecoveryCodeNotFound(_))
+        ));
+        let view = session.get_entry_secret_by_id(entry_id).unwrap();
+        assert_eq!(
+            view.mfa_recovery_codes
+                .iter()
+                .find(|c| c.id == ids[0])
+                .unwrap()
+                .code
+                .expose_secret(),
+            "RC-1111-NEW"
+        );
+
+        // Mark code used under MarkStruckThrough, then restore to unused.
+        session.mark_recovery_code_used(entry_id, ids[0]).unwrap();
+        let meta = session.get_entry_metadata(entry_id).unwrap();
+        assert_eq!(meta.recovery_codes_total, 3);
+        assert_eq!(meta.recovery_codes_remaining, 2);
+
+        session
+            .restore_recovery_code_unused(entry_id, ids[0])
+            .unwrap();
+        let meta = session.get_entry_metadata(entry_id).unwrap();
+        assert_eq!(meta.recovery_codes_total, 3);
+        assert_eq!(meta.recovery_codes_remaining, 3);
+        let err_missing_restore = session.restore_recovery_code_unused(entry_id, Uuid::new_v4());
+        assert!(matches!(
+            err_missing_restore,
+            Err(VaultError::RecoveryCodeNotFound(_))
+        ));
+
+        // Delete active code and already-used code; nonexistent returns RecoveryCodeNotFound.
+        session.delete_recovery_code(entry_id, ids[1]).unwrap();
+        session.mark_recovery_code_used(entry_id, ids[2]).unwrap();
+        session.delete_recovery_code(entry_id, ids[2]).unwrap();
+        let err_missing_delete = session.delete_recovery_code(entry_id, ids[2]);
+        assert!(matches!(
+            err_missing_delete,
+            Err(VaultError::RecoveryCodeNotFound(_))
+        ));
+
+        let meta = session.get_entry_metadata(entry_id).unwrap();
+        assert_eq!(meta.recovery_codes_total, 1);
+        assert_eq!(meta.recovery_codes_remaining, 1);
+
+        // Add more and clear all codes.
+        session
+            .add_recovery_codes(
+                entry_id,
+                vec![SecretString::from("RC-4444"), SecretString::from("RC-5555")],
+            )
+            .unwrap();
+        let cleared = session.clear_recovery_codes(entry_id).unwrap();
+        assert_eq!(cleared, 3);
+        assert_eq!(session.clear_recovery_codes(entry_id).unwrap(), 0);
+
+        let view_after = session.get_entry_secret_by_id(entry_id).unwrap();
+        assert!(view_after.mfa_recovery_codes.is_empty());
+        assert_eq!(
+            view_after
+                .totp_uri
+                .as_ref()
+                .map(|s| s.expose_secret()),
+            Some(expected_totp)
+        );
+        assert_eq!(
+            session.recovery_code_used_policy().unwrap(),
+            RecoveryCodeUsedPolicy::MarkStruckThrough
+        );
     }
 }

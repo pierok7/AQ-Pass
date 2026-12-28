@@ -56,6 +56,75 @@ pub fn read_regular_capped(path: &Path, max_bytes: u64) -> Result<Vec<u8>, Backu
     Ok(buf)
 }
 
+/// Returns `true` only for Microsoft Cloud Files filter reparse tags
+/// (`IO_REPARSE_TAG_CLOUD` = `0x9000_001A` through `IO_REPARSE_TAG_CLOUD_F` = `0x9000_F01A`).
+///
+/// Explicitly rejects symlinks (`0xA000_000C`), mount points / junctions (`0xA000_0003`),
+/// AppExecLink (`0x8000_001B`), and any other reparse point tag (fail-closed).
+pub fn is_allowed_cloud_reparse_tag(tag: u32) -> bool {
+    const IO_REPARSE_TAG_CLOUD_BASE: u32 = 0x9000_001A;
+    const IO_REPARSE_TAG_CLOUD_MASK: u32 = !0x0000_F000;
+    (tag & IO_REPARSE_TAG_CLOUD_MASK) == IO_REPARSE_TAG_CLOUD_BASE
+}
+
+/// Returns `true` if `path`/`meta` represents a symlink or a disallowed reparse point.
+///
+/// On Windows, Microsoft Cloud Files filter reparse points (`IO_REPARSE_TAG_CLOUD`..
+/// `IO_REPARSE_TAG_CLOUD_F`, such as OneDrive Files On-Demand) are allowed after inspecting
+/// the real reparse tag via `FindFirstFileW` without opening or hydrating the file.
+/// Any failure to inspect the tag fails closed (returns `true`).
+pub fn is_disallowed_reparse_or_symlink(path: &Path, meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FindClose, FindFirstFileW, FILE_ATTRIBUTE_REPARSE_POINT, WIN32_FIND_DATAW,
+        };
+
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
+            return false;
+        }
+
+        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        while wide.len() > 1
+            && (wide.last() == Some(&(b'\\' as u16)) || wide.last() == Some(&(b'/' as u16)))
+        {
+            if wide.len() == 3 && wide[1] == (b':' as u16) {
+                break;
+            }
+            wide.pop();
+        }
+        wide.push(0);
+
+        let mut find_data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
+        // SAFETY: `wide` is a valid null-terminated UTF-16 path and `find_data` is writable.
+        let handle = unsafe { FindFirstFileW(wide.as_ptr(), &mut find_data) };
+        if handle == INVALID_HANDLE_VALUE {
+            return true;
+        }
+        // SAFETY: `handle` is a valid search handle returned by `FindFirstFileW`.
+        unsafe {
+            FindClose(handle);
+        }
+
+        if (find_data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
+            // Fail closed on TOCTOU state change between metadata query and FindFirstFileW.
+            return true;
+        }
+        return !is_allowed_cloud_reparse_tag(find_data.dwReserved0);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 #[cfg(windows)]
 fn open_regular_read_no_follow(path: &Path) -> Result<File, BackupError> {
     use std::os::windows::fs::OpenOptionsExt;
@@ -63,8 +132,41 @@ fn open_regular_read_no_follow(path: &Path) -> Result<File, BackupError> {
 
     use windows_sys::Win32::Foundation::HANDLE;
     use windows_sys::Win32::Storage::FileSystem::{
-        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY,
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+        FileAttributeTagInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_OPEN_REPARSE_POINT,
+    };
+
+    let check_reparse_tag = |file: &File| -> Result<bool, BackupError> {
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: `file.as_raw_handle()` is a valid open Win32 handle.
+        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut info) };
+        if ok == 0 {
+            return Err(BackupError::Io(std::io::Error::last_os_error()));
+        }
+        if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+            return Err(BackupError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "target path is not a regular file",
+            )));
+        }
+        if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
+            return Ok(false);
+        }
+        let mut tag_info: FILE_ATTRIBUTE_TAG_INFO = unsafe { std::mem::zeroed() };
+        // SAFETY: `file.as_raw_handle()` is valid and `tag_info` has the exact buffer size passed.
+        let tag_ok = unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle() as HANDLE,
+                FileAttributeTagInfo,
+                (&mut tag_info as *mut FILE_ATTRIBUTE_TAG_INFO).cast(),
+                std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+            )
+        };
+        if tag_ok == 0 || !is_allowed_cloud_reparse_tag(tag_info.ReparseTag) {
+            return Err(BackupError::SymlinkNotAllowed(path.to_path_buf()));
+        }
+        Ok(true)
     };
 
     let file = match OpenOptions::new()
@@ -75,7 +177,7 @@ fn open_regular_read_no_follow(path: &Path) -> Result<File, BackupError> {
         Ok(f) => f,
         Err(err) => {
             if let Ok(meta) = fs::symlink_metadata(path) {
-                if meta.file_type().is_symlink() {
+                if is_disallowed_reparse_or_symlink(path, &meta) {
                     return Err(BackupError::SymlinkNotAllowed(path.to_path_buf()));
                 }
             }
@@ -83,22 +185,20 @@ fn open_regular_read_no_follow(path: &Path) -> Result<File, BackupError> {
         }
     };
 
-    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-    // SAFETY: `file.as_raw_handle()` is a valid open Win32 handle.
-    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut info) };
-    if ok == 0 {
-        return Err(BackupError::Io(std::io::Error::last_os_error()));
+    let is_allowed_cloud_reparse = check_reparse_tag(&file)?;
+    if !is_allowed_cloud_reparse {
+        return Ok(file);
     }
-    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-        return Err(BackupError::SymlinkNotAllowed(path.to_path_buf()));
-    }
-    if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
-        return Err(BackupError::Io(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "target path is not a regular file",
-        )));
-    }
-    Ok(file)
+
+    // Close the reparse-point handle and reopen without FILE_FLAG_OPEN_REPARSE_POINT
+    // so OneDrive / cldflt.sys can hydrate the file transparently, then re-verify against TOCTOU.
+    drop(file);
+    let hydrated = OpenOptions::new()
+        .read(true)
+        .open(path)
+        .map_err(BackupError::Io)?;
+    let _ = check_reparse_tag(&hydrated)?;
+    Ok(hydrated)
 }
 
 #[cfg(unix)]
@@ -235,6 +335,10 @@ fn sync_parent_dir(path: &Path) -> Result<(), std::io::Error> {
 #[cfg(windows)]
 fn replace_file_atomic(src: &Path, dst: &Path) -> Result<(), std::io::Error> {
     use std::os::windows::ffi::OsStrExt;
+    use std::time::Duration;
+    use windows_sys::Win32::Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION,
+    };
     use windows_sys::Win32::Storage::FileSystem::{
         MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
     };
@@ -250,18 +354,34 @@ fn replace_file_atomic(src: &Path, dst: &Path) -> Result<(), std::io::Error> {
         .chain(std::iter::once(0))
         .collect();
 
-    // SAFETY: Both `src_wide` and `dst_wide` are valid null-terminated UTF-16 paths.
-    let ok = unsafe {
-        MoveFileExW(
-            src_wide.as_ptr(),
-            dst_wide.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
-    if ok == 0 {
-        Err(std::io::Error::last_os_error())
-    } else {
-        Ok(())
+    const RETRY_DELAYS_MS: [u64; 5] = [40, 80, 120, 160, 200];
+
+    let mut attempt = 0usize;
+    loop {
+        // SAFETY: Both `src_wide` and `dst_wide` are valid null-terminated UTF-16 paths.
+        let ok = unsafe {
+            MoveFileExW(
+                src_wide.as_ptr(),
+                dst_wide.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok != 0 {
+            return Ok(());
+        }
+
+        let err = std::io::Error::last_os_error();
+        let win_code = err.raw_os_error().map(|c| c as u32);
+        let is_transient_cloud_lock = matches!(
+            win_code,
+            Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION | ERROR_ACCESS_DENIED)
+        );
+        if is_transient_cloud_lock && attempt < RETRY_DELAYS_MS.len() {
+            std::thread::sleep(Duration::from_millis(RETRY_DELAYS_MS[attempt]));
+            attempt += 1;
+            continue;
+        }
+        return Err(err);
     }
 }
 
@@ -271,4 +391,37 @@ fn replace_file_atomic(src: &Path, dst: &Path) -> Result<(), std::io::Error> {
     #[cfg(unix)]
     sync_parent_dir(dst)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_allowed_cloud_reparse_tag;
+
+    #[test]
+    fn allowed_cloud_reparse_tags_accept_only_cloud_filter_range() {
+        for nibble in 0u32..=15 {
+            let tag = 0x9000_001Au32 | (nibble << 12);
+            assert!(
+                is_allowed_cloud_reparse_tag(tag),
+                "expected cloud tag 0x{tag:08X} to be allowed"
+            );
+        }
+
+        let disallowed = [
+            0xA000_000Cu32, // IO_REPARSE_TAG_SYMLINK
+            0xA000_0003u32, // IO_REPARSE_TAG_MOUNT_POINT
+            0x8000_001Bu32, // IO_REPARSE_TAG_APPEXECLINK
+            0x0000_0000u32,
+            u32::MAX,
+            0x9000_0019u32,
+            0x9000_001Bu32,
+            0x9001_001Au32,
+        ];
+        for tag in disallowed {
+            assert!(
+                !is_allowed_cloud_reparse_tag(tag),
+                "expected tag 0x{tag:08X} to be rejected"
+            );
+        }
+    }
 }

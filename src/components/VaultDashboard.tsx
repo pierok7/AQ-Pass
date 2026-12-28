@@ -21,6 +21,8 @@ import { ImportExportView } from './ImportExportView';
 import { QrCodeSvg } from './QrCodeSvg';
 import { CountdownBar } from './RevealCountdown';
 import { formatProtectionBadge, SecurityMfaModal } from './SecurityMfaModal';
+import { RecoveryCodesPreview } from './RecoveryCodesPreview';
+import { parseRecoveryCodesText } from '../utils/recoveryCodes';
 
 type DashboardTab = 'vault' | 'chrome' | 'import_export' | 'backup';
 
@@ -33,13 +35,6 @@ function normalizeTotpUri(raw: string, labelTitle: string, labelUser: string): s
   const issuer = encodeURIComponent(labelTitle.trim() || 'Account');
   const account = encodeURIComponent(labelUser.trim() || 'user');
   return `otpauth://totp/${issuer}:${account}?secret=${cleanSecret}&issuer=${issuer}`;
-}
-
-function parseRecoveryCodesText(text: string): string[] {
-  return text
-    .split(/[\r\n,;]+/)
-    .map((line) => line.trim())
-    .filter(Boolean);
 }
 
 type ScopeFilter =
@@ -105,6 +100,13 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
   const [recoveryCodesOpen, setRecoveryCodesOpen] = useState(false);
   const [entryRecoveryCodes, setEntryRecoveryCodes] = useState<AccountRecoveryCodeDto[]>([]);
   const [quickRecoveryText, setQuickRecoveryText] = useState('');
+  const [editingRecoveryCodeId, setEditingRecoveryCodeId] = useState<string | null>(null);
+  const [editingRecoveryCodeValue, setEditingRecoveryCodeValue] = useState('');
+
+  const parsedQuickRecoveryCodes = useMemo(
+    () => parseRecoveryCodesText(quickRecoveryText),
+    [quickRecoveryText],
+  );
 
   const [newFolderName, setNewFolderName] = useState('');
   const [showSecurityModal, setShowSecurityModal] = useState(false);
@@ -128,6 +130,8 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
 
   useEffect(() => {
     clearEntryQr();
+    setEditingRecoveryCodeId(null);
+    setEditingRecoveryCodeValue('');
   }, [selectedEntryId, activeTab, clearEntryQr]);
 
   useEffect(() => {
@@ -435,10 +439,18 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
     }
   };
 
+  const reloadRecoveryDrawer = async (entryId: string) => {
+    const secret = await api.revealEntrySecret(entryId, false);
+    setEntryRecoveryCodes(secret.mfa_recovery_codes);
+    await refreshData();
+  };
+
   const handleToggleRecoveryCodes = async (entryId: string) => {
     if (recoveryCodesOpen) {
       setRecoveryCodesOpen(false);
       setEntryRecoveryCodes([]);
+      setEditingRecoveryCodeId(null);
+      setEditingRecoveryCodeValue('');
       return;
     }
     setError(null);
@@ -455,18 +467,20 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
   };
 
   const handleAddQuickRecoveryCodes = async (entryId: string) => {
-    const lines = parseRecoveryCodesText(quickRecoveryText);
+    const lines = parsedQuickRecoveryCodes;
     if (lines.length === 0) return;
     setError(null);
     setBusy(true);
     try {
       await api.addEntryRecoveryCodes(entryId, lines);
       setQuickRecoveryText('');
-      const secret = await api.revealEntrySecret(entryId, false);
-      setEntryRecoveryCodes(secret.mfa_recovery_codes);
+      await reloadRecoveryDrawer(entryId);
       setRecoveryCodesOpen(true);
-      await refreshData();
-      setNotice(`Aggiunti ${lines.length} codici di recupero alla voce.`);
+      setNotice(
+        lines.length === 1
+          ? 'Aggiunto 1 codice di recupero alla voce.'
+          : `Aggiunti ${lines.length} codici di recupero alla voce.`,
+      );
     } catch (err) {
       setError(String(err));
     } finally {
@@ -486,9 +500,103 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
     setBusy(true);
     try {
       await api.markEntryRecoveryCodeUsed(entryId, codeId);
-      const secret = await api.revealEntrySecret(entryId, false);
-      setEntryRecoveryCodes(secret.mfa_recovery_codes);
-      await refreshData();
+      if (editingRecoveryCodeId === codeId) {
+        setEditingRecoveryCodeId(null);
+        setEditingRecoveryCodeValue('');
+      }
+      await reloadRecoveryDrawer(entryId);
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDeleteRecoveryCode = async (entryId: string, codeId: string) => {
+    const confirmed = window.confirm(
+      'Eliminare definitivamente questo codice di recupero dalla voce?',
+    );
+    if (!confirmed) return;
+    setError(null);
+    setBusy(true);
+    try {
+      await api.deleteEntryRecoveryCode(entryId, codeId);
+      if (editingRecoveryCodeId === codeId) {
+        setEditingRecoveryCodeId(null);
+        setEditingRecoveryCodeValue('');
+      }
+      await reloadRecoveryDrawer(entryId);
+      setNotice('Codice di recupero eliminato.');
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleStartEditRecoveryCode = (rc: AccountRecoveryCodeDto) => {
+    setError(null);
+    setEditingRecoveryCodeId(rc.id);
+    setEditingRecoveryCodeValue(rc.code);
+  };
+
+  const handleCancelEditRecoveryCode = () => {
+    setEditingRecoveryCodeId(null);
+    setEditingRecoveryCodeValue('');
+  };
+
+  const handleSaveEditRecoveryCode = async (entryId: string, codeId: string) => {
+    const trimmed = editingRecoveryCodeValue.trim();
+    if (!trimmed) {
+      setError('Il codice di recupero non può essere vuoto.');
+      return;
+    }
+    setError(null);
+    setBusy(true);
+    try {
+      await api.updateEntryRecoveryCode(entryId, codeId, trimmed);
+      setEditingRecoveryCodeId(null);
+      setEditingRecoveryCodeValue('');
+      await reloadRecoveryDrawer(entryId);
+      setNotice('Codice di recupero aggiornato.');
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRestoreRecoveryCodeUnused = async (entryId: string, codeId: string) => {
+    setError(null);
+    setBusy(true);
+    try {
+      await api.restoreEntryRecoveryCodeUnused(entryId, codeId);
+      await reloadRecoveryDrawer(entryId);
+      setNotice('Codice di recupero ripristinato come attivo.');
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleClearRecoveryCodes = async (entryId: string) => {
+    const confirmed = window.confirm(
+      'Eliminare tutti i codici di recupero salvati per questa voce? L’operazione non è reversibile.',
+    );
+    if (!confirmed) return;
+    setError(null);
+    setBusy(true);
+    try {
+      const removedCount = await api.clearEntryRecoveryCodes(entryId);
+      setEditingRecoveryCodeId(null);
+      setEditingRecoveryCodeValue('');
+      await reloadRecoveryDrawer(entryId);
+      setNotice(
+        removedCount === 1
+          ? 'Rimosso 1 codice di recupero dalla voce.'
+          : `Rimossi ${removedCount} codici di recupero dalla voce.`,
+      );
     } catch (err) {
       setError(String(err));
     } finally {
@@ -1200,32 +1308,133 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
                             Nessun codice di recupero salvato per questa voce.
                           </p>
                         ) : (
-                          <ul className="recovery-list">
-                            {entryRecoveryCodes.map((rc) => (
-                              <li
-                                key={rc.id}
-                                className={`recovery-row ${rc.used_at ? 'recovery-used' : ''}`}
+                          <>
+                            <div className="recovery-drawer-header">
+                              <span className="field-label">
+                                Codici salvati ({entryRecoveryCodes.length})
+                              </span>
+                              <button
+                                type="button"
+                                className="btn btn-danger btn-sm"
+                                onClick={() => void handleClearRecoveryCodes(selectedEntry.id)}
+                                disabled={busy}
                               >
-                                <span className="mono-cell">{rc.code}</span>
-                                {rc.used_at ? (
-                                  <span className="badge badge-muted">Usato</span>
-                                ) : (
-                                  <button
-                                    type="button"
-                                    className="btn btn-ghost btn-sm"
-                                    onClick={() =>
-                                      void handleMarkRecoveryCodeUsed(selectedEntry.id, rc.id)
-                                    }
-                                    disabled={busy}
-                                  >
-                                    {status.recovery_code_used_policy === 'delete_permanently'
-                                      ? 'Elimina'
-                                      : 'Segna usato'}
-                                  </button>
-                                )}
-                              </li>
-                            ))}
-                          </ul>
+                                Svuota tutti
+                              </button>
+                            </div>
+                            <ul className="recovery-list">
+                              {entryRecoveryCodes.map((rc) => (
+                                <li
+                                  key={rc.id}
+                                  className={`recovery-row ${rc.used_at ? 'recovery-used' : ''}`}
+                                >
+                                  {editingRecoveryCodeId === rc.id ? (
+                                    <div className="recovery-edit-row">
+                                      <input
+                                        type="text"
+                                        className="text-input mono-input recovery-edit-input"
+                                        aria-label="Modifica codice di recupero"
+                                        value={editingRecoveryCodeValue}
+                                        onChange={(e) =>
+                                          setEditingRecoveryCodeValue(e.target.value)
+                                        }
+                                        autoComplete="off"
+                                        spellCheck={false}
+                                        disabled={busy}
+                                      />
+                                      <div className="recovery-row-actions">
+                                        <button
+                                          type="button"
+                                          className="btn btn-primary btn-sm"
+                                          onClick={() =>
+                                            void handleSaveEditRecoveryCode(
+                                              selectedEntry.id,
+                                              rc.id,
+                                            )
+                                          }
+                                          disabled={busy || !editingRecoveryCodeValue.trim()}
+                                        >
+                                          Salva
+                                        </button>
+                                        <button
+                                          type="button"
+                                          className="btn btn-ghost btn-sm"
+                                          onClick={handleCancelEditRecoveryCode}
+                                          disabled={busy}
+                                        >
+                                          Annulla
+                                        </button>
+                                      </div>
+                                    </div>
+                                  ) : (
+                                    <>
+                                      <div className="recovery-code-cell">
+                                        <code className="mono-cell">{rc.code}</code>
+                                        {rc.used_at && (
+                                          <span className="badge badge-muted">Usato</span>
+                                        )}
+                                      </div>
+                                      <div className="recovery-row-actions">
+                                        {rc.used_at ? (
+                                          <button
+                                            type="button"
+                                            className="btn btn-ghost btn-sm"
+                                            onClick={() =>
+                                              void handleRestoreRecoveryCodeUnused(
+                                                selectedEntry.id,
+                                                rc.id,
+                                              )
+                                            }
+                                            disabled={busy}
+                                          >
+                                            Ripristina
+                                          </button>
+                                        ) : (
+                                          <button
+                                            type="button"
+                                            className="btn btn-ghost btn-sm"
+                                            onClick={() =>
+                                              void handleMarkRecoveryCodeUsed(
+                                                selectedEntry.id,
+                                                rc.id,
+                                              )
+                                            }
+                                            disabled={busy}
+                                          >
+                                            {status.recovery_code_used_policy ===
+                                            'delete_permanently'
+                                              ? 'Usa ed elimina'
+                                              : 'Segna usato'}
+                                          </button>
+                                        )}
+                                        <button
+                                          type="button"
+                                          className="btn btn-ghost btn-sm"
+                                          onClick={() => handleStartEditRecoveryCode(rc)}
+                                          disabled={busy}
+                                        >
+                                          Modifica
+                                        </button>
+                                        <button
+                                          type="button"
+                                          className="btn btn-danger btn-sm"
+                                          onClick={() =>
+                                            void handleDeleteRecoveryCode(
+                                              selectedEntry.id,
+                                              rc.id,
+                                            )
+                                          }
+                                          disabled={busy}
+                                        >
+                                          Elimina
+                                        </button>
+                                      </div>
+                                    </>
+                                  )}
+                                </li>
+                              ))}
+                            </ul>
+                          </>
                         )}
 
                         <div className="field-group">
@@ -1243,12 +1452,13 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
                             spellCheck={false}
                             disabled={busy}
                           />
+                          <RecoveryCodesPreview codes={parsedQuickRecoveryCodes} />
                           <div className="actions-row">
                             <button
                               type="button"
                               className="btn btn-secondary btn-sm"
                               onClick={() => void handleAddQuickRecoveryCodes(selectedEntry.id)}
-                              disabled={busy || !quickRecoveryText.trim()}
+                              disabled={busy || parsedQuickRecoveryCodes.length === 0}
                             >
                               Aggiungi codici
                             </button>

@@ -136,6 +136,18 @@ export const api = {
   markEntryRecoveryCodeUsed: (entryId: string, codeId: string) =>
     invoke<void>('mark_entry_recovery_code_used', { entryId, codeId }),
 
+  deleteEntryRecoveryCode: (entryId: string, codeId: string) =>
+    invoke<void>('delete_entry_recovery_code', { entryId, codeId }),
+
+  updateEntryRecoveryCode: (entryId: string, codeId: string, newCode: string) =>
+    invoke<void>('update_entry_recovery_code', { entryId, codeId, newCode }),
+
+  restoreEntryRecoveryCodeUnused: (entryId: string, codeId: string) =>
+    invoke<void>('restore_entry_recovery_code_unused', { entryId, codeId }),
+
+  clearEntryRecoveryCodes: (entryId: string) =>
+    invoke<number>('clear_entry_recovery_codes', { entryId }),
+
   setRecoveryCodeUsedPolicy: (policy: RecoveryCodeUsedPolicy) =>
     invoke<VaultStatus>('set_recovery_code_used_policy', { policy }),
 

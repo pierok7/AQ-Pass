@@ -50,6 +50,9 @@ pub enum VaultError {
     #[error("recovery code not found: {0}")]
     RecoveryCodeNotFound(Uuid),
 
+    #[error("recovery code must not be empty")]
+    EmptyRecoveryCode,
+
     #[error("duplicate entry id: {0}")]
     DuplicateEntry(Uuid),
 
