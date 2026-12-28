@@ -6,6 +6,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [1.3.0] — 2026-12-28
+
+### Added
+- **OneDrive / Windows Cloud Files Support (`ADR-006`, Item 6.3):**
+  - Replaced blind `FILE_ATTRIBUTE_REPARSE_POINT` rejection with a fail-closed Windows reparse tag allowlist (`is_allowed_cloud_reparse_tag` and `is_disallowed_reparse_or_symlink` in `aq-backup`, reused across `path_guard.rs`).
+  - Only Microsoft Cloud Filter tags (`IO_REPARSE_TAG_CLOUD`..`IO_REPARSE_TAG_CLOUD_F`, `0x9000_001A..=0x9000_F01A`) are allowed; symlinks (`IO_REPARSE_TAG_SYMLINK`), junctions (`IO_REPARSE_TAG_MOUNT_POINT`), and unknown reparse tags remain strictly rejected.
+  - Added bounded retry with backoff (`ERROR_SHARING_VIOLATION`, `ERROR_LOCK_VIOLATION`, `ERROR_ACCESS_DENIED`) in `replace_file_atomic` to tolerate transient OneDrive sync locks, and kept `aq-platform/src/shred.rs` strictly fail-closed on cloud/reparse files.
+- **Full Entry Recovery Code Management (`ADR-006`, Item 6.1):**
+  - Added `delete_recovery_code`, `update_recovery_code`, `restore_recovery_code_unused`, and `clear_recovery_codes` on `VaultSession` with explicit `zeroize()` on removed/replaced secrets.
+  - Exposed matching Tauri IPC commands and typed TypeScript wrappers with direct drawer controls (**Elimina**, inline **Modifica**, **Ripristina**, and **Svuota tutti**) independent of `RecoveryCodeUsedPolicy`.
+- **Smart Multi-Column Recovery Code Parser & Live Preview (`ADR-006`, Item 6.2):**
+  - Added `src/utils/recoveryCodes.ts` (`parseRecoveryCodesText`) supporting two-column tabbed/multi-space formats, numbered prefixes (`1.`, `2)`, `#1`), bullet lists, `,`/`;` delimiters, and preserved internal single spaces.
+  - Added shared `RecoveryCodesPreview` component displaying live detected counts before saving in both `EntryEditorForm` and the quick-add drawer.
+- **CI & Code Signing Policy:**
+  - Added `.github/workflows/build-windows.yml` for automated Windows builds, full test suites, and zero-network-crate verification on GitHub-hosted `windows-latest` runners.
+  - Added `CODE_SIGNING_POLICY.md` in preparation for SignPath Foundation open-source code signing.
+
+---
+
 ## [1.2.2] — 2026-12-22
 
 ### Added

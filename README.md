@@ -1,4 +1,4 @@
-# AQ-Pass v1.2.2
+# AQ-Pass v1.3.0
 
 **AQ-Pass** is a **100% offline, local-first desktop password manager** built with **Tauri v2**, **Rust**, and a **Zero-Secret React/TypeScript UI**. Designed with KeePass-grade cryptography, strict OS/process isolation, and zero network exposure (`network_exposure: "none"`), AQ-Pass keeps your credentials, TOTP authenticators, and recovery codes strictly on your machine — with no cloud sync, no telemetry, and no auto-updaters.
 
@@ -25,7 +25,7 @@
 
 ---
 
-## Features ("KeePass 2027" Edition — v1.2.2)
+## Features ("KeePass 2027" Edition — v1.3.0)
 
 - **Multi-Manager Importer (7 Managers / 11 Formats) & Encrypted Export:**
   - Safe 4-stage pipeline (`Parse -> Normalize -> Zero-Secret Dry-Run & Deduplication -> Atomic Commit`).
@@ -43,6 +43,9 @@
   - On-demand **Mostra QR Code** button inside each entry's 2FA section (hidden by default) to transfer TOTP authenticators offline to a new smartphone.
 - **Multi-Device Pairing for Shared 2FA Vaults (`ADR-005`):**
   - Authorize secondary Windows PCs on the same OneDrive/shared `.aqp` vault via one-time `AQ-ERK-v1` unlock (*"Autorizza questo PC (Multi-Device Pairing)"*), read-only on `.aqp` (zero sync conflicts, PC 1 stays valid, same smartphone TOTP code works on all paired PCs).
+- **OneDrive / Cloud Files Support & Recovery Codes UX (`ADR-006`):**
+  - Create, open, and save `.aqp` vaults inside Windows **OneDrive** folders via a fail-closed Cloud Filter reparse tag allowlist (`IO_REPARSE_TAG_CLOUD*`), keeping symlinks, junctions, unknown tags, and cloud file shredding strictly blocked.
+  - Full per-entry recovery code management (**Elimina**, inline **Modifica**, **Ripristina**, and **Svuota tutti**) independent of `RecoveryCodeUsedPolicy`, plus smart multi-column/numbered paste parsing with live preview.
   - Transparent & explicit `v1.2.1` backfill (*"Prepara vault v1.2.1 per Multi-Device"*) and per-PC *"Rimuovi autorizzazione da questo PC"* in *Sicurezza & MFA*.
 - **Safe Atomic Persistence, Snapshots & Pre-Restore Backups:**
   - Atomic write-temp + `fsync` + replace on every save, encrypted `.aqbackup` snapshots, backward-compatible `AQVault v1 → v2` opening, and automatic `pre-restore-*.aqp.bak` backups before every restore/rollback.
@@ -100,18 +103,18 @@ This builds `dist/` and compiles the standalone binary at `src-tauri\target\rele
 
 ### Deterministic Release Build & Offline Smoke-Test (Recommended)
 ```powershell
-.\scripts\build-release.ps1 -Version v1.2.2
+.\scripts\build-release.ps1 -Version v1.3.0
 ```
 This script:
 1. Builds the frontend (`npm run build`).
 2. Compiles `aq-pass.exe` in release mode with `--features custom-protocol`.
 3. Runs the full verification test suite (`cargo test --workspace`, `cargo test --package aq-pass --features custom-protocol`, and `npm run test`).
-4. Packages `releases\v1.2.2\aq-pass.exe`, `SHA256SUMS.txt` (UTF-8 without BOM), and `vault_format_version.txt` (`2`).
+4. Packages `releases\v1.3.0\aq-pass.exe`, `SHA256SUMS.txt` (UTF-8 without BOM), and `vault_format_version.txt` (`2`).
 5. Executes a standalone offline smoke-test verifying that port `1420` is closed, `aq-pass.exe` launches cleanly with a visible window, and **0 TCP connections / 0 UDP endpoints** are opened by the binary or its entire recursive descendant process tree (including `msedgewebview2.exe` grandchild processes).
 
 To skip the interactive smoke-test (e.g., headless CI):
 ```powershell
-.\scripts\build-release.ps1 -Version v1.2.2 -SkipSmokeTest
+.\scripts\build-release.ps1 -Version v1.3.0 -SkipSmokeTest
 ```
 
 ---
@@ -121,8 +124,8 @@ To skip the interactive smoke-test (e.g., headless CI):
 Before running a packaged release binary, verify its integrity against `SHA256SUMS.txt`:
 
 ```powershell
-Get-Content .\releases\v1.2.2\SHA256SUMS.txt
-(Get-FileHash -Algorithm SHA256 .\releases\v1.2.2\aq-pass.exe).Hash.ToLowerInvariant()
+Get-Content .\releases\v1.3.0\SHA256SUMS.txt
+(Get-FileHash -Algorithm SHA256 .\releases\v1.3.0\aq-pass.exe).Hash.ToLowerInvariant()
 ```
 The two SHA-256 digests must match identically.
 
