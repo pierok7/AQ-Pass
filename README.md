@@ -79,6 +79,7 @@ AQ-Pass is distributed as a **single standalone portable executable (`aq-pass.ex
 
 - **No installer & no admin rights:** download `aq-pass.exe` from [GitHub Releases](https://github.com/pierok7/AQ-Pass/releases) and double-click to run. It writes no installation registry keys, installs no background services, and has no auto-updater (`network_exposure: "none"`).
 - **Optional integrity check:** `SHA256SUMS.txt` is **not** required to run the app — it is provided only if you want to verify the binary hash.
+- **Code Signing Policy:** see [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md) *(application pending for free Open Source code signing by [SignPath.io](https://signpath.io/) / [SignPath Foundation](https://signpath.org/))*.
 - **Full End-User Guide (Italian):** see [GUIDA-UTENTE.md](GUIDA-UTENTE.md) for step-by-step instructions (creating your first vault, Keyfile, 2FA/TOTP, `AQ-ERK-v1` recovery, import/export, backups, and multi-PC considerations).
 
 ---
